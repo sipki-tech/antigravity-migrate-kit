@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        node: [20, 22]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Run zero-dependency isolated test suite
+        run: npm test
+      - name: Run built-in blind-spot & secret verifier on own plugin payload
+        run: node plugins/antigravity-migrate-kit/scripts/migrate-cli.mjs verify plugins/antigravity-migrate-kit --single-plugin-dir --json
+      - name: Offline strict lint & ship pre-flight via antigravity-meta-plugin-kit
+        run: |
+          git clone --depth 1 https://github.com/sipki-tech/antigravity-meta-plugin-kit /tmp/meta-kit
+          node /tmp/meta-kit/plugins/antigravity-meta-plugin-kit/scripts/meta-kit.mjs ship --strict --skip-agy .

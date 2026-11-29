@@ -1,0 +1,29 @@
+{
+  "name": "@sipki-tech/antigravity-migrate-kit",
+  "version": "0.1.0",
+  "description": "Sandbox-first, zero-dependency migration, audit, dual-harness, and hash-verified rollback plugin for porting Claude Code setups to Google Antigravity (agy 1.5.18+).",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "migrate-cli": "./plugins/antigravity-migrate-kit/scripts/migrate-cli.mjs"
+  },
+  "scripts": {
+    "test": "MIGRATE_KIT_TEST_MODE=1 node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": "https://github.com/sipki-tech/antigravity-migrate-kit",
+  "keywords": [
+    "antigravity",
+    "claude-code",
+    "migration",
+    "plugin",
+    "dual-harness",
+    "mcp",
+    "skills",
+    "subagents"
+  ],
+  "author": "sipki-tech",
+  "license": "MIT"
+}

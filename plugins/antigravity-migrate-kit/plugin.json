@@ -1,0 +1,30 @@
+{
+  "name": "antigravity-migrate-kit",
+  "displayName": "Migrate Kit",
+  "version": "0.1.0",
+  "description": "Sandbox-first full audit, safe migration, dual-harness generator, and SHA-256 rollback from Claude Code to Google Antigravity.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "sipki-tech",
+    "url": "https://github.com/sipki-tech"
+  },
+  "homepage": "https://github.com/sipki-tech/antigravity-migrate-kit",
+  "repository": "https://github.com/sipki-tech/antigravity-migrate-kit",
+  "license": "MIT",
+  "keywords": [
+    "antigravity",
+    "claude-code",
+    "migration",
+    "audit",
+    "dual-harness",
+    "rollback",
+    "mcp",
+    "subagents"
+  ],
+  "category": "Developer Tools",
+  "suggestedPrompts": [
+    "/migrate-audit Run a read-only audit of ~/.claude and this workspace for Antigravity compatibility",
+    "/migrate-claude Migrate my Claude Code setup into an isolated sandbox first, verify all gates, then prepare live install",
+    "/migrate-dual-harness Add .antigravity-plugin/plugin.json and .agents/ to this repo while keeping .claude/ untouched"
+  ]
+}

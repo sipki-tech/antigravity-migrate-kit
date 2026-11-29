@@ -1,0 +1,9 @@
+.sandbox/
+node_modules/
+.DS_Store
+*.log
+.env
+.env.*
+!.env.example
+installed_version.json
+coverage/

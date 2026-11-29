@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Migrate Kit Logo">
+  <defs>
+    <linearGradient id="mk-bg" x1="28" y1="28" x2="228" y2="228" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="mk-claude" x1="56" y1="78" x2="112" y2="178" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="mk-agy" x1="144" y1="72" x2="204" y2="184" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="55%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#A855F7"/>
+    </linearGradient>
+    <linearGradient id="mk-bridge" x1="92" y1="128" x2="164" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FB923C"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+  </defs>
+  <rect x="24" y="24" width="208" height="208" rx="44" fill="url(#mk-bg)" stroke="#334155" stroke-width="4"/>
+  <rect x="52" y="76" width="52" height="104" rx="14" fill="none" stroke="url(#mk-claude)" stroke-width="10"/>
+  <circle cx="78" cy="108" r="7" fill="#FBBF24"/>
+  <circle cx="78" cy="148" r="7" fill="#FB923C"/>
+  <path d="M104 128 H152 M138 112 L156 128 L138 144" fill="none" stroke="url(#mk-bridge)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="180,72 208,128 180,184 152,128" fill="none" stroke="url(#mk-agy)" stroke-width="10" stroke-linejoin="round"/>
+  <circle cx="180" cy="128" r="9" fill="#38BDF8"/>
+</svg>

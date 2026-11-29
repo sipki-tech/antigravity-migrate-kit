@@ -1,0 +1,479 @@
+// Gate 2: Static blind-spot linter catching EVERY known agy 1.5.17–1.5.18 trap
+// that `agy plugin validate --strict` does NOT catch (works on both plugin roots and `.agents/` workspace dirs).
+
+import fs from "node:fs";
+import path from "node:path";
+import {
+  ALLOWED_MANIFEST_KEYS,
+  FORBIDDEN_AGENT_TOOLS,
+  GROUPED_HOOK_EVENTS,
+  KEBAB_RE,
+  KNOWN_HOOK_EVENTS,
+  LIMITS,
+  NATIVE_AGENT_TOOLS,
+  RESERVED_AGENT_NAMES,
+  SEMVER_RE,
+  VALID_AUTH_DELIVERIES,
+  VALID_AUTH_TYPES,
+  VALID_EXEC_POLICIES,
+  VALID_MODEL_TIERS,
+  VALID_RULE_TRIGGERS,
+} from "../constants.mjs";
+import { estimateTokens, hasUtf8Bom, readTextUtf8 } from "../fs-safe.mjs";
+import { splitFrontmatter } from "../parsers/frontmatter.mjs";
+import { parseJsonc, parseStrictJson } from "../parsers/jsonc.mjs";
+
+const FORBIDDEN_MANIFEST_KEYS = new Set([
+  "hooks",
+  "mcpServers",
+  "agents",
+  "rules",
+  "commands",
+  "workflows",
+  "variables",
+  "interface",
+]);
+
+function walkAllEntries(rootDir) {
+  const symlinks = [];
+  const bomFiles = [];
+  const walk = (dir, relBase) => {
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+      const lst = fs.lstatSync(full);
+      if (lst.isSymbolicLink()) {
+        symlinks.push({ file: rel, target: fs.readlinkSync(full) });
+        continue;
+      }
+      if (lst.isDirectory()) {
+        if (entry.name === ".git" || entry.name === "node_modules") continue;
+        walk(full, rel);
+      } else if (lst.isFile()) {
+        const fd = fs.openSync(full, "r");
+        try {
+          const head = Buffer.alloc(3);
+          const n = fs.readSync(fd, head, 0, 3, 0);
+          if (n === 3 && hasUtf8Bom(head)) bomFiles.push(rel);
+        } finally {
+          fs.closeSync(fd);
+        }
+      }
+    }
+  };
+  walk(rootDir, "");
+  return { symlinks, bomFiles };
+}
+
+function locateManifest(pluginDir) {
+  const candidates = [
+    path.join(pluginDir, ".antigravity-plugin/plugin.json"),
+    path.join(pluginDir, ".gemini-plugin/plugin.json"),
+    path.join(pluginDir, "plugin.json"),
+  ];
+  return candidates.filter((p) => fs.existsSync(p));
+}
+
+export function lintPluginBlindSpots(
+  pluginDir,
+  { dualHarness = false, isWorkspaceAgentsDir = false } = {},
+) {
+  const errors = [];
+  const warnings = [];
+  const pushErr = (file, code, message) => errors.push({ severity: "error", file, code, message });
+  const pushWarn = (file, code, message) =>
+    warnings.push({ severity: "warning", file, code, message });
+
+  if (!fs.existsSync(pluginDir)) {
+    pushErr(pluginDir, "MISSING_DIR", "Target directory does not exist.");
+    return { ok: false, errors, warnings };
+  }
+
+  // 1. Symlinks & UTF-8 BOM scan
+  const { symlinks, bomFiles } = walkAllEntries(pluginDir);
+  for (const s of symlinks) {
+    pushErr(
+      s.file,
+      "SYMLINK_FORBIDDEN",
+      `Symlink inside target (${s.file} -> ${s.target}) breaks agy 1.5.x (#1275/#1462/#1554/#1831).`,
+    );
+  }
+  for (const b of bomFiles) {
+    pushErr(b, "UTF8_BOM_FORBIDDEN", `UTF-8 BOM detected in ${b} (can cause silent empty plugin load).`);
+  }
+
+  // 2. Dead plugin directories (commands/, workflows/)
+  if (!dualHarness && !isWorkspaceAgentsDir) {
+    for (const deadDir of ["commands", "workflows"]) {
+      if (fs.existsSync(path.join(pluginDir, deadDir))) {
+        pushErr(deadDir, "DEAD_PLUGIN_DIR", `Plugins never load Markdown ${deadDir}/; migrate to skills/*/SKILL.md.`);
+      }
+    }
+  }
+
+  // 3. Strict plugin.json manifest validation (for plugins, not workspace .agents/ dirs)
+  if (!isWorkspaceAgentsDir) {
+    const manifests = locateManifest(pluginDir);
+    if (manifests.length === 0) {
+      pushErr("plugin.json", "MISSING_MANIFEST", "No plugin.json found.");
+    } else {
+      if (manifests.length > 1) {
+        pushWarn("plugin.json", "MULTIPLE_MANIFESTS", "Multiple Antigravity plugin manifests found.");
+      }
+      const mfPath = manifests[0];
+      const mfRel = path.relative(pluginDir, mfPath);
+      try {
+        const mf = parseStrictJson(fs.readFileSync(mfPath, "utf8"), mfRel);
+        if (!mf.name || !KEBAB_RE.test(String(mf.name))) {
+          pushErr(mfRel, "INVALID_PLUGIN_NAME", `Invalid plugin name "${mf.name}"; must be lowercase kebab-case.`);
+        }
+        if (typeof mf.displayName === "string" && /^antigravity\b/i.test(mf.displayName.trim())) {
+          pushWarn(mfRel, "DISPLAY_NAME_PREFIX", `displayName "${mf.displayName}" should not start with "Antigravity".`);
+        }
+        if (mf.version && !SEMVER_RE.test(String(mf.version))) {
+          pushErr(mfRel, "INVALID_SEMVER", `Invalid version "${mf.version}".`);
+        }
+        if (mf.logo && typeof mf.logo === "string" && !/^https?:\/\//i.test(mf.logo)) {
+          const logoAbs = path.resolve(pluginDir, mf.logo);
+          if (!fs.existsSync(logoAbs)) {
+            pushErr(mfRel, "MISSING_LOGO_FILE", `Declared logo "${mf.logo}" does not exist.`);
+          }
+        }
+        if (Array.isArray(mf.suggestedPrompts) && mf.suggestedPrompts.length > LIMITS.MAX_SUGGESTED_PROMPTS) {
+          pushWarn(mfRel, "TOO_MANY_PROMPTS", `suggestedPrompts exceeds max ${LIMITS.MAX_SUGGESTED_PROMPTS}.`);
+        }
+        for (const k of Object.keys(mf)) {
+          if (FORBIDDEN_MANIFEST_KEYS.has(k)) {
+            pushErr(mfRel, "FORBIDDEN_MANIFEST_KEY", `Forbidden key "${k}" in plugin.json fails --strict.`);
+          } else if (!ALLOWED_MANIFEST_KEYS.has(k)) {
+            pushWarn(mfRel, "UNKNOWN_MANIFEST_KEY", `Unknown key "${k}" in plugin.json.`);
+          }
+        }
+      } catch (err) {
+        pushErr(mfRel, "INVALID_STRICT_JSON", err.message);
+      }
+    }
+  }
+
+  // 4. Agents validation
+  const agentsDir = path.join(pluginDir, "agents");
+  if (fs.existsSync(agentsDir)) {
+    for (const entry of fs.readdirSync(agentsDir, { withFileTypes: true })) {
+      if (entry.name.startsWith(".")) continue;
+      if (entry.name.endsWith(".toml")) {
+        pushErr(`agents/${entry.name}`, "LEGACY_TOML_AGENT", "agents/*.toml is silently ignored in agy 1.5.18.");
+        continue;
+      }
+      if (entry.name === "agent.json") {
+        pushWarn(`agents/${entry.name}`, "INTERNAL_AGENT_JSON", "agent.json is internal-only and not loaded.");
+        continue;
+      }
+      let mdPath = null;
+      let relPath = null;
+      if (entry.isFile() && entry.name.endsWith(".md")) {
+        mdPath = path.join(agentsDir, entry.name);
+        relPath = `agents/${entry.name}`;
+      } else if (entry.isDirectory() && fs.existsSync(path.join(agentsDir, entry.name, "agent.md"))) {
+        mdPath = path.join(agentsDir, entry.name, "agent.md");
+        relPath = `agents/${entry.name}/agent.md`;
+      }
+      if (!mdPath) continue;
+
+      const parsed = splitFrontmatter(readTextUtf8(mdPath));
+      if (!parsed.hasFrontmatter) {
+        pushErr(relPath, "AGENT_NO_FRONTMATTER", "Agent file missing YAML frontmatter.");
+        continue;
+      }
+      const d = parsed.data;
+      if (!d.name || !KEBAB_RE.test(String(d.name))) {
+        pushErr(relPath, "AGENT_INVALID_NAME", `Invalid agent name "${d.name}".`);
+      } else if (RESERVED_AGENT_NAMES.has(String(d.name))) {
+        pushErr(relPath, "AGENT_RESERVED_NAME", `Agent name "${d.name}" collides with built-in Antigravity agent.`);
+      }
+      if (d.model !== undefined && !VALID_MODEL_TIERS.has(String(d.model))) {
+        pushErr(relPath, "AGENT_INVALID_MODEL", `Invalid model "${d.model}"; must be one of inherit|flash_lite|flash|pro.`);
+      } else if (d.model === "pro") {
+        pushWarn(relPath, "AGENT_PRO_DOWNGRADE_TRAP", 'model: "pro" downgrades Neon/Carbon sessions to Hydrogen; prefer "inherit".');
+      }
+      if (d.commandExecutionPolicy !== undefined && !VALID_EXEC_POLICIES.has(String(d.commandExecutionPolicy))) {
+        pushErr(relPath, "AGENT_INVALID_EXEC_POLICY", `Invalid commandExecutionPolicy "${d.commandExecutionPolicy}".`);
+      }
+      if (d.tools !== undefined) {
+        if (!Array.isArray(d.tools)) {
+          pushErr(relPath, "AGENT_CSV_TOOLS", "Agent tools: must be a YAML list ([]string), never a CSV string.");
+        } else {
+          for (const t of d.tools) {
+            const name = String(t);
+            if (name in FORBIDDEN_AGENT_TOOLS) {
+              pushErr(relPath, "AGENT_FORBIDDEN_TOOL", `Forbidden agent tool "${name}": ${FORBIDDEN_AGENT_TOOLS[name]}`);
+            } else if (!NATIVE_AGENT_TOOLS.has(name)) {
+              pushErr(relPath, "AGENT_UNKNOWN_TOOL", `Unknown agent tool "${name}" crashes subagent startup in agy 1.5.18.`);
+            }
+          }
+        }
+      }
+      if (d.mcpServers !== undefined) {
+        if (!Array.isArray(d.mcpServers) || d.mcpServers.some((x) => !x || typeof x !== "object")) {
+          pushErr(relPath, "AGENT_INVALID_MCPSERVERS", "Agent mcpServers must be a YAML list of objects ([]object).");
+        }
+      }
+    }
+  }
+
+  // 5. Rules validation
+  const rulesDir = path.join(pluginDir, "rules");
+  let alwaysOnTokens = 0;
+  if (fs.existsSync(rulesDir)) {
+    for (const entry of fs.readdirSync(rulesDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
+      if (entry.name.toUpperCase() === "README.MD") continue;
+      const full = path.join(rulesDir, entry.name);
+      const rel = `rules/${entry.name}`;
+      const raw = readTextUtf8(full);
+      const parsed = splitFrontmatter(raw);
+      const bodyBytes = Buffer.byteLength(parsed.body, "utf8");
+      if (bodyBytes > LIMITS.MAX_FILE_BYTES) {
+        pushErr(rel, "RULE_EXCEEDS_24KB", `Rule body (${bodyBytes} B) exceeds 24,000 B cap.`);
+      }
+
+      const isUpperAgentsOrGemini = entry.name === "AGENTS.md" || entry.name === "GEMINI.md";
+      if (!parsed.hasFrontmatter) {
+        if (!isUpperAgentsOrGemini) {
+          pushErr(rel, "RULE_MISSING_TRIGGER", `Rule "${rel}" lacks frontmatter trigger: (only uppercase rules/AGENTS.md or rules/GEMINI.md may omit frontmatter).`);
+        } else {
+          alwaysOnTokens += estimateTokens(parsed.body);
+        }
+        continue;
+      }
+
+      const trig = parsed.data.trigger;
+      if (!VALID_RULE_TRIGGERS.has(String(trig))) {
+        pushErr(rel, "RULE_INVALID_TRIGGER", `Invalid trigger "${trig}" in ${rel}.`);
+      }
+      if (trig === "always_on") {
+        alwaysOnTokens += estimateTokens(parsed.body);
+      }
+      if (trig === "model_decision" && (!parsed.data.description || !String(parsed.data.description).trim())) {
+        pushErr(rel, "RULE_MODEL_DECISION_NO_DESC", `model_decision rule ${rel} requires a non-empty description:.`);
+      }
+      const globs = parsed.data.globs ?? parsed.data.glob;
+      if (trig === "glob" && (!globs || (typeof globs === "string" && !globs.trim()))) {
+        pushErr(rel, "RULE_GLOB_MISSING_PATTERN", `glob rule ${rel} requires a non-empty globs: string.`);
+      }
+      if (globs !== undefined) {
+        if (Array.isArray(globs)) {
+          pushErr(rel, "RULE_GLOBS_ARRAY", `globs in ${rel} must be a quoted comma-separated string, not a YAML array.`);
+        } else if (typeof globs === "string" && /\{[^}]*,[^}]*\}/.test(globs)) {
+          pushErr(rel, "RULE_GLOB_BRACES", `globs "${globs}" in ${rel} uses {a,b} braces which silently break Antigravity comma-splitting.`);
+        }
+      }
+    }
+  }
+  if (alwaysOnTokens > LIMITS.MAX_ALWAYS_ON_TOKENS) {
+    pushErr("rules/", "RULES_BUDGET_EXCEEDED", `Aggregate always_on rules (${alwaysOnTokens} tokens) exceed 20,000-token budget (#1254 drops overflow!).`);
+  } else if (alwaysOnTokens > LIMITS.SAFE_ALWAYS_ON_TOKENS) {
+    pushWarn("rules/", "RULES_BUDGET_HIGH", `Aggregate always_on rules (${alwaysOnTokens} tokens) exceed safe threshold ${LIMITS.SAFE_ALWAYS_ON_TOKENS}.`);
+  }
+
+  // 6. Skills validation
+  const skillsDir = path.join(pluginDir, "skills");
+  if (fs.existsSync(skillsDir)) {
+    for (const entry of fs.readdirSync(skillsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+      const skillMd = path.join(skillsDir, entry.name, "SKILL.md");
+      const rel = `skills/${entry.name}/SKILL.md`;
+      if (!fs.existsSync(skillMd)) {
+        pushErr(rel, "SKILL_MISSING_MD", `Skill folder "${entry.name}" missing SKILL.md.`);
+        continue;
+      }
+      const parsed = splitFrontmatter(readTextUtf8(skillMd));
+      if (!parsed.hasFrontmatter) {
+        pushErr(rel, "SKILL_NO_FRONTMATTER", `${rel} missing YAML frontmatter.`);
+        continue;
+      }
+      if (!parsed.data.name || !KEBAB_RE.test(String(parsed.data.name))) {
+        pushErr(rel, "SKILL_INVALID_NAME", `Invalid skill name "${parsed.data.name}" in ${rel}.`);
+      } else if (parsed.data.name !== entry.name) {
+        pushErr(rel, "SKILL_NAME_MISMATCH", `Skill name "${parsed.data.name}" does not match folder "${entry.name}".`);
+      }
+      if (!parsed.data.description || !String(parsed.data.description).trim()) {
+        pushErr(rel, "SKILL_MISSING_DESCRIPTION", `Skill "${entry.name}" missing description.`);
+      }
+      const bodyBytes = Buffer.byteLength(parsed.body, "utf8");
+      if (bodyBytes > LIMITS.MAX_FILE_BYTES) {
+        pushErr(rel, "SKILL_EXCEEDS_24KB", `Skill "${entry.name}" body (${bodyBytes} B) exceeds 24,000 B silent truncation cap.`);
+      } else if (bodyBytes > LIMITS.WARN_BODY_BYTES) {
+        pushWarn(rel, "SKILL_NEAR_24KB", `Skill "${entry.name}" body (${bodyBytes} B) exceeds 20,000 B warning threshold.`);
+      }
+    }
+  }
+
+  // 7. Hooks validation (strict JSON, named groups, matcher regex, .mjs/.js/.sh/.py script audit, missing script check)
+  const hooksPath = path.join(pluginDir, "hooks.json");
+  if (fs.existsSync(hooksPath)) {
+    try {
+      const hooks = parseStrictJson(fs.readFileSync(hooksPath, "utf8"), "hooks.json");
+      for (const [groupKey, groupVal] of Object.entries(hooks)) {
+        if (KNOWN_HOOK_EVENTS.includes(groupKey)) {
+          pushErr("hooks.json", "HOOK_EVENT_AT_ROOT", `Event "${groupKey}" placed at root instead of inside a named hook group.`);
+          continue;
+        }
+        if (!groupVal || typeof groupVal !== "object") continue;
+        for (const [evKey, evVal] of Object.entries(groupVal)) {
+          if (evKey === "enabled") continue;
+          if (!KNOWN_HOOK_EVENTS.includes(evKey)) {
+            pushErr("hooks.json", "HOOK_UNKNOWN_EVENT", `Unknown hook event "${evKey}" in group "${groupKey}".`);
+            continue;
+          }
+          const isGrouped = GROUPED_HOOK_EVENTS.has(evKey);
+          if (!Array.isArray(evVal)) {
+            pushErr("hooks.json", "HOOK_INVALID_SHAPE", `Event "${evKey}" must be an array.`);
+            continue;
+          }
+          const handlers = [];
+          for (const item of evVal) {
+            if (isGrouped) {
+              if (!item || !Array.isArray(item.hooks)) {
+                pushErr("hooks.json", "HOOK_EXPECTED_MATCHER_GROUP", `Grouped event "${evKey}" expects [{matcher, hooks}].`);
+              } else {
+                if (typeof item.matcher === "string" && item.matcher !== "" && item.matcher !== "*") {
+                  try {
+                    new RegExp(item.matcher);
+                  } catch (reErr) {
+                    pushErr("hooks.json", "HOOK_INVALID_MATCHER_REGEX", `Invalid matcher regex "${item.matcher}": ${reErr.message}`);
+                  }
+                }
+                handlers.push(...item.hooks);
+              }
+            } else {
+              if (item && Array.isArray(item.hooks)) {
+                pushErr("hooks.json", "HOOK_EXPECTED_FLAT_ARRAY", `Flat event "${evKey}" must NOT wrap handlers in {matcher, hooks}.`);
+              } else {
+                handlers.push(item);
+              }
+            }
+          }
+          for (const h of handlers) {
+            if (!h || typeof h !== "object") continue;
+            if (h.type === "prompt") {
+              pushErr("hooks.json", "HOOK_PROMPT_CRASHES", 'type: "prompt" crashes every tool call at runtime in agy 1.5.17–1.5.18.');
+            } else if (h.type !== "command") {
+              pushErr("hooks.json", "HOOK_INVALID_TYPE", `Unsupported hook type "${h.type}".`);
+            }
+            if (typeof h.command === "string") {
+              if (/\$\{?PLUGIN_ROOT\}?|\$PLUGIN_ROOT/.test(h.command)) {
+                pushErr("hooks.json", "HOOK_PLUGIN_ROOT_VAR", `Hook command must not reference PLUGIN_ROOT ("${h.command}"); use relative ./scripts/...`);
+              }
+              const sm = h.command.match(/(?:\.\/)?((?:\.agents\/)?scripts\/[A-Za-z0-9_./-]+\.(?:mjs|js|cjs|sh|py))/);
+              if (sm) {
+                const scriptAbs = path.join(pluginDir, sm[1]);
+                if (!fs.existsSync(scriptAbs)) {
+                  pushErr(sm[1], "HOOK_SCRIPT_MISSING", `Hook command references missing script "${sm[1]}" (cwd = dirname(hooks.json)).`);
+                } else {
+                  const src = readTextUtf8(scriptAbs);
+                  if (/["']toolCall["']\s*:/.test(src) && /injectSteps/.test(src)) {
+                    pushErr(sm[1], "HOOK_TOOLCALL_INJECT_CRASH", "injectSteps[].toolCall crashes turn with exit code 3 in agy 1.5.17–1.5.18.");
+                  }
+                  if (/\bephemeralMessage\b/.test(src)) {
+                    pushWarn(sm[1], "HOOK_DEPRECATED_EPHEMERAL_MSG", "ephemeralMessage is deprecated in agy 1.5.17+; use systemMessage.");
+                  }
+                  if (/\bexit\s+2\b|process\.exit\(\s*2\s*\)|sys\.exit\(\s*2\s*\)/.test(src)) {
+                    pushErr(sm[1], "HOOK_CLAUDE_EXIT_2", "Unported Claude exit-code-2 blocking detected; Antigravity fails open on non-zero exit (use exit 0 + JSON decision).");
+                  }
+                  if (evKey === "Stop") {
+                    if (/["']model_stop["']/.test(src)) {
+                      pushErr(sm[1], "HOOK_STOP_LOWERCASE_REASON", 'Stop hook checks "model_stop" instead of protobuf "NO_TOOL_CALL".');
+                    }
+                    const emitsContinue = /["']continue["']/.test(src);
+                    if (emitsContinue && !/(?:isStopContinuation|executionNum)/.test(src)) {
+                      pushErr(sm[1], "HOOK_STOP_MISSING_LOOP_GUARD", "Stop hook emitting continue is missing continuationActive || executionNum > 0 loop guard (#1923).");
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } catch (err) {
+      pushErr("hooks.json", "INVALID_STRICT_JSON", err.message);
+    }
+  }
+
+  // 8. MCP validation
+  const mcpPath = path.join(pluginDir, "mcp_config.json");
+  if (fs.existsSync(mcpPath)) {
+    try {
+      const mcp = parseJsonc(readTextUtf8(mcpPath), "mcp_config.json");
+      if (mcp.variables !== undefined) {
+        pushErr("mcp_config.json", "MCP_ROOT_VARIABLES", "variables[] must be declared per-server inside mcpServers.<name>, never at root.");
+      }
+      const servers = mcp.mcpServers && typeof mcp.mcpServers === "object" ? mcp.mcpServers : {};
+      for (const [sName, sCfg] of Object.entries(servers)) {
+        if (!sCfg || typeof sCfg !== "object") continue;
+        if ("type" in sCfg) {
+          pushErr("mcp_config.json", "MCP_FORBIDDEN_TYPE", `MCP "${sName}" has forbidden Claude key "type".`);
+        }
+        if ("httpUrl" in sCfg) {
+          pushErr("mcp_config.json", "MCP_FORBIDDEN_HTTPURL", `MCP "${sName}" uses forbidden "httpUrl"; use primary "url".`);
+        }
+        const url = sCfg.url || sCfg.serverUrl;
+        if (typeof url === "string" && /\/sse(?:\?|$)/i.test(url)) {
+          pushErr("mcp_config.json", "MCP_LEGACY_SSE", `MCP "${sName}" uses unsupported /sse endpoint; use Streamable HTTP or wrap with mcp-remote.`);
+        }
+        if (typeof sCfg.command === "string" && /\$\{?PLUGIN_ROOT\}?/.test(sCfg.command)) {
+          pushErr("mcp_config.json", "MCP_PLUGIN_ROOT_IN_COMMAND", `MCP "${sName}" uses \${PLUGIN_ROOT} in "command" (never expanded); move to "args".`);
+        }
+        if (sCfg.env && typeof sCfg.env === "object") {
+          if ("PLUGIN_ROOT" in sCfg.env || "PLUGIN_DATA" in sCfg.env) {
+            pushErr("mcp_config.json", "MCP_RESERVED_ENV_KEY", `MCP "${sName}" must not declare PLUGIN_ROOT/PLUGIN_DATA inside env.`);
+          }
+        }
+        const serialized = JSON.stringify(sCfg);
+        if (/\$\{env:[^}]+\}/.test(serialized)) {
+          pushErr("mcp_config.json", "MCP_CLAUDE_ENV_SYNTAX", `MCP "${sName}" contains \${env:...} which Antigravity never expands; use variables[].`);
+        }
+        if (sCfg.tools && typeof sCfg.tools === "object") {
+          for (const [tName, tCfg] of Object.entries(sCfg.tools)) {
+            if (tCfg && typeof tCfg === "object" && typeof tCfg.background === "boolean") {
+              pushErr("mcp_config.json", "MCP_BACKGROUND_BOOL", `MCP "${sName}" tool "${tName}" uses boolean background; must be string "off"|"always".`);
+            }
+          }
+        }
+      }
+    } catch (err) {
+      pushErr("mcp_config.json", "INVALID_MCP_JSON", err.message);
+    }
+  }
+
+  // 9. auth.json validation
+  const authPath = path.join(pluginDir, "auth.json");
+  if (fs.existsSync(authPath)) {
+    try {
+      const auth = parseStrictJson(fs.readFileSync(authPath, "utf8"), "auth.json");
+      const providers = auth?.providers;
+      if (!providers || typeof providers !== "object") {
+        pushErr("auth.json", "AUTH_MISSING_PROVIDERS", "auth.json must declare a top-level providers object.");
+      } else {
+        for (const [pid, pcfg] of Object.entries(providers)) {
+          if (!pcfg || typeof pcfg !== "object") continue;
+          if (!VALID_AUTH_TYPES.has(pcfg.type)) {
+            pushErr("auth.json", "AUTH_INVALID_TYPE", `auth.json provider "${pid}" has invalid type "${pcfg.type}".`);
+          }
+          if (pcfg.delivery && !VALID_AUTH_DELIVERIES.has(pcfg.delivery)) {
+            pushErr("auth.json", "AUTH_INVALID_DELIVERY", `auth.json provider "${pid}" has invalid delivery "${pcfg.delivery}".`);
+          }
+        }
+      }
+    } catch (err) {
+      pushErr("auth.json", "INVALID_AUTH_JSON", err.message);
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    warnings,
+  };
+}
