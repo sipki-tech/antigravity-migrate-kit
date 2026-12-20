@@ -21,8 +21,8 @@ const CLAUDE_EVENT_MAP = Object.freeze({
   },
   PostToolUse: {
     target: "PostToolUse",
-    mode: "lossy",
-    note: "Antigravity PostToolUse does not pass tool stdout and ignores overwriteResult in agy 1.5.18.",
+    mode: "adapted",
+    note: "Antigravity PostToolUse passes tool `result` (agy 1.5.22+) and supports `overwriteResult` (agy 1.5.21+) plus `rootConversationId`.",
   },
   PostToolUseFailure: {
     target: "PostToolUse",
@@ -51,9 +51,22 @@ export function rewriteClaudeMatcher(rawMatcher) {
   let rewritten = String(rawMatcher);
   for (const [claudeTool, agyPattern] of Object.entries(CLAUDE_HOOK_MATCHER_MAP)) {
     const re = new RegExp(`\\b${claudeTool}\\b`, "g");
-    rewritten = rewritten.replace(re, agyPattern);
+    const safeReplacement = agyPattern.includes("|") ? `(?:${agyPattern})` : agyPattern;
+    rewritten = rewritten.replace(re, safeReplacement);
   }
   return rewritten;
+}
+
+function shellQuoteArg(arg) {
+  const s = String(arg ?? "");
+  if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(s)) return s;
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+function combineCommandAndArgs(command, args) {
+  const base = String(command || "").trim();
+  if (!Array.isArray(args) || args.length === 0) return base;
+  return `${base} ${args.map((a) => shellQuoteArg(a)).join(" ")}`;
 }
 
 function tokenizeCommand(cmd) {
@@ -82,9 +95,10 @@ function normalizeHookCommand(
   cmd = cmd.replace(/\$(?:CLAUDE_)?PLUGIN_ROOT\//g, "./");
   cmd = cmd.replace(/\$\{(?:CLAUDE_)?PLUGIN_ROOT\}|\$(?:CLAUDE_)?PLUGIN_ROOT\b/g, ".");
 
-  // Inspect command tokens to accurately resolve full absolute, ~/, ./, scripts/, or hooks/ script paths.
+  // Inspect command tokens to accurately resolve ALL absolute, ~/, ./, scripts/, or hooks/ script paths.
   let scriptRef = null;
   const tokens = tokenizeCommand(cmd);
+  const replacements = [];
   for (const tok of tokens) {
     const val = tok.unquoted;
     if (!/\.(?:mjs|js|cjs|sh|py)$/i.test(val)) continue;
@@ -123,10 +137,14 @@ function normalizeHookCommand(
         : tok.raw.startsWith("'")
           ? `'./${targetRelPath}'`
           : `./${targetRelPath}`;
-      cmd = `${cmd.slice(0, tok.start)}${replacement}${cmd.slice(tok.end)}`;
-      scriptRef = targetRelPath;
-      break;
+      replacements.push({ start: tok.start, end: tok.end, replacement });
+      if (!scriptRef) scriptRef = targetRelPath;
     }
+  }
+
+  for (let i = replacements.length - 1; i >= 0; i -= 1) {
+    const r = replacements[i];
+    cmd = `${cmd.slice(0, r.start)}${r.replacement}${cmd.slice(r.end)}`;
   }
 
   return { command: cmd, scriptRef };
@@ -210,7 +228,8 @@ function convertHooksObject(
         }
         if (!h.command) continue;
 
-        const { command, scriptRef } = normalizeHookCommand(h.command, {
+        const combinedCmd = combineCommandAndArgs(h.command, h.args);
+        const { command, scriptRef } = normalizeHookCommand(combinedCmd, {
           scope,
           sourceBaseDir,
           homeDir,

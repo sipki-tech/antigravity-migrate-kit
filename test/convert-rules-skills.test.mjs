@@ -105,4 +105,41 @@ describe("rules, skills, and commands converters", () => {
     assert.equal(skipShared.skills.some((s) => s.name === "shared-ux"), false);
     assert.ok(skipShared.skipped.some((s) => s.reason === "SKIP_SHARED_AGENTS_SYMLINK"));
   });
+
+  it("rewrites self-skill ${CLAUDE_PLUGIN_ROOT} paths, loads both CLAUDE.md & .claude/CLAUDE.md, and guards workspace @includes", () => {
+    const subSb = createTestSandbox("rules-skills-v020-");
+    try {
+      subSb.writeFile(
+        path.join(subSb.projectDir, "CLAUDE.md"),
+        "# Root Rules\nSee @~/outside.md and @../escape.md and @./local.md.\n",
+      );
+      subSb.writeFile(path.join(subSb.projectDir, "local.md"), "# Local doc\n");
+      subSb.writeFile(path.join(subSb.projectDir, ".claude/CLAUDE.md"), "# Dot Claude Rules\n");
+      subSb.writeFile(
+        path.join(subSb.claudeDir, "skills/ui-pro/SKILL.md"),
+        "---\nname: ui-pro\ndescription: UI tool\nallowed-tools: Read, Bash\n---\nRun python3 ${CLAUDE_PLUGIN_ROOT}/.claude/skills/ui-pro/scripts/search.py\n",
+      );
+
+      const disc = discoverClaudeEnvironment({
+        sourceHome: subSb.sourceHome,
+        projectDir: subSb.projectDir,
+      });
+      const rulesRes = convertClaudeRules(disc);
+      assert.ok(rulesRes.projectRules.some((r) => r.targetRelPath === "AGENTS.md"));
+      assert.ok(rulesRes.projectRules.some((r) => r.targetRelPath === ".agents/rules/claude-dot-claude.md"));
+      const rootRule = rulesRes.projectRules.find((r) => r.targetRelPath === "AGENTS.md");
+      assert.doesNotMatch(rootRule.content, /@\[outside\.md\]/);
+      assert.doesNotMatch(rootRule.content, /@\[escape\.md\]/);
+      assert.match(rootRule.content, /@\[local\.md\]\(\.\/local\.md\)/);
+
+      const skRes = convertClaudeSkillsAndCommands(disc);
+      const uiSkill = skRes.skills.find((s) => s.name === "ui-pro");
+      assert.ok(uiSkill);
+      assert.match(uiSkill.skillMdContent, /python3 scripts\/search\.py/);
+      // allowed-tools WITHOUT context: fork must NOT synthesize a spurious -worker agent!
+      assert.equal(skRes.synthesizedAgents.length, 0);
+    } finally {
+      subSb.cleanup();
+    }
+  });
 });

@@ -91,4 +91,49 @@ describe("Gate 2 blind-spot linter catches every agy 1.5.17–1.5.18 trap", () =
       assert.ok(codes.has(expected), `Expected blind-spot linter to catch ${expected}`);
     }
   });
+
+  it("catches agy 1.5.25-1.6.1 traps: MCP prefix >32/>=64/charset, dot/__pycache__, 0644 mcp_config, themes, and auth.json OAuth2", () => {
+    const pDir = path.join(sb.root, "agy161-traps");
+    sb.writeJson(path.join(pDir, "plugin.json"), {
+      name: "demo-p",
+      version: "1.0.0",
+    });
+    sb.writeFile(path.join(pDir, "skills/ok-skill/.gitignore"), "*.log\n");
+    sb.writeFile(
+      path.join(pDir, "skills/ok-skill/SKILL.md"),
+      "---\nname: ok-skill\ndescription: Demo skill.\n---\nBody\n",
+    );
+    const mcpFile = sb.writeJson(path.join(pDir, "mcp_config.json"), {
+      mcpServers: {
+        "bad.dot": { url: "https://example.com/mcp" },
+        ["x".repeat(25)]: { url: "https://example.com/mcp", headers: { Authorization: "Bearer ${TOK}" } },
+        ["y".repeat(55)]: { url: "https://example.com/mcp" },
+      },
+    });
+    if (process.platform !== "win32") fs.chmodSync(mcpFile, 0o644);
+    sb.writeJson(path.join(pDir, "auth.json"), {
+      providers: {
+        p1: {
+          type: "oauth2",
+          additionalAllowedUnauthenticatedHTTPHosts: [""],
+          oauth2: { authorizeUrl: "http://insecure.test/auth", tokenUrl: "https://ok.test/tok" },
+        },
+      },
+    });
+    sb.writeFile(path.join(pDir, "themes/README.md"), "# not json\n");
+
+    const res = lintPluginBlindSpots(pDir);
+    const errCodes = new Set(res.errors.map((e) => e.code));
+    const warnCodes = new Set(res.warnings.map((w) => w.code));
+    assert.ok(errCodes.has("MCP_PREFIX_INVALID_CHARSET"));
+    assert.ok(errCodes.has("MCP_PREFIX_EXCEEDS_64"));
+    assert.ok(errCodes.has("AUTH_INVALID_UNAUTH_HOSTS"));
+    assert.ok(errCodes.has("AUTH_INSECURE_OAUTH_URL"));
+    assert.ok(warnCodes.has("MCP_PREFIX_EXCEEDS_32"));
+    assert.ok(warnCodes.has("BUNDLE_EXCLUDED_DOT_OR_PYCACHE"));
+    assert.ok(warnCodes.has("THEME_NON_JSON"));
+    if (process.platform !== "win32") {
+      assert.ok(warnCodes.has("MCP_PERMISSIONS_TOO_OPEN"));
+    }
+  });
 });

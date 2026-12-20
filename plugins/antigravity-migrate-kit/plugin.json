@@ -1,7 +1,7 @@
 {
   "name": "antigravity-migrate-kit",
   "displayName": "Migrate Kit",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Sandbox-first full audit, safe migration, dual-harness generator, and SHA-256 rollback from Claude Code to Google Antigravity.",
   "logo": "assets/logo.svg",
   "author": {

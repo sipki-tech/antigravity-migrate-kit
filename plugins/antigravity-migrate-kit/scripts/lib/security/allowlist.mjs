@@ -47,6 +47,7 @@ export function isHardBlockedPath(relOrAbsPath) {
   const base = segments[segments.length - 1] || "";
 
   if (HARD_BLOCK_BASENAMES.has(base)) return true;
+  if (/^\.env(?:\.(?!example$|sample$|template$).+)?$/i.test(base)) return true;
   if (HARD_BLOCK_EXTENSIONS.some((ext) => base.toLowerCase().endsWith(ext))) return true;
   if (/^\.claude\.json\.(backup|corrupted)\./i.test(base)) return true;
   if (/^daemon-auth-/i.test(base)) return true;

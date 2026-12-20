@@ -3,7 +3,12 @@
 // Zero external dependencies (Node >= 20 built-ins only).
 
 import path from "node:path";
-import { LIMITS, PLUGIN_VERSION } from "./lib/constants.mjs";
+import {
+  DEFAULT_CORE_PLUGIN_NAME,
+  DEFAULT_MCP_PLUGIN_NAME,
+  LIMITS,
+  PLUGIN_VERSION,
+} from "./lib/constants.mjs";
 import { emitDualHarnessOverlay } from "./lib/emitters/dual-harness.mjs";
 import { emitPluginBundle } from "./lib/emitters/plugin-bundle.mjs";
 import { isMainModule, writeJsonAtomic, writeTextAtomic } from "./lib/fs-safe.mjs";
@@ -37,8 +42,8 @@ Key Options:
   --mode <mode>               plugin-bundle (default) | dual-harness | both
   --symlinks <mode>           materialize (default) | skip-shared
   --mcp-dedupe <mode>         auto (default) | name-only | off
-  --plugin-name <name>        Core plugin name (default: migrated-claude-kit)
-  --mcp-plugin-name <name>    Secret-bearing MCP plugin name (default: migrated-claude-mcp)
+  --plugin-name <name>        Core plugin name (default: ${DEFAULT_CORE_PLUGIN_NAME})
+  --mcp-plugin-name <name>    Secret-bearing MCP plugin name (default: ${DEFAULT_MCP_PLUGIN_NAME})
   --single-plugin             Combine secret-bearing MCPs into core plugin (disables plugin until /plugin setup)
   --memory-mode <mode>        plugin-bundle (default) | project-excluded | both | off
   --memory-max-age-days <n>   Project memory staleness cutoff (default: ${LIMITS.DEFAULT_MEMORY_MAX_AGE_DAYS})
@@ -119,6 +124,15 @@ function parsePositiveIntFlag(raw, name, fallback) {
   return n;
 }
 
+function parseEnumFlag(raw, name, allowed, fallback) {
+  if (raw === undefined) return fallback;
+  const val = String(raw);
+  if (!allowed.includes(val)) {
+    throw new Error(`Flag "--${name}" must be one of [${allowed.join(", ")}] (got "${val}").`);
+  }
+  return val;
+}
+
 function buildIrOptions(flags) {
   return {
     sourceDir: flags.source,
@@ -128,9 +142,11 @@ function buildIrOptions(flags) {
     collisionGeminiDir: flags["collision-gemini"],
     noGlobal: Boolean(flags["no-global"]),
     standaloneClaudePluginDir: flags["claude-plugin"],
-    symlinksMode: flags.symlinks || "materialize",
-    mcpDedupe: flags["mcp-dedupe"] || "auto",
-    mcpPluginName: flags["mcp-plugin-name"] || "migrated-claude-mcp",
+    symlinksMode: parseEnumFlag(flags.symlinks, "symlinks", ["materialize", "skip-shared"], "materialize"),
+    mcpDedupe: parseEnumFlag(flags["mcp-dedupe"], "mcp-dedupe", ["auto", "name-only", "off"], "auto"),
+    pluginName: flags["plugin-name"] || DEFAULT_CORE_PLUGIN_NAME,
+    mcpPluginName: flags["mcp-plugin-name"] || DEFAULT_MCP_PLUGIN_NAME,
+    splitSecretMcps: !flags["single-plugin"],
     maxSkillBytes: parsePositiveIntFlag(
       flags["max-skill-bytes"],
       "max-skill-bytes",
@@ -145,7 +161,7 @@ function buildIrOptions(flags) {
     includeDisabledPlugins: Boolean(flags["include-disabled-plugins"]),
     includeHomeProjectMcps: !flags["no-home-project-mcps"],
     enableLocalBins: Boolean(flags["enable-local-bins"]),
-    sonnetTier: flags["sonnet-tier"] || "inherit",
+    sonnetTier: parseEnumFlag(flags["sonnet-tier"], "sonnet-tier", ["inherit", "flash"], "inherit"),
     scanRoots: flags["scan-roots"] ? String(flags["scan-roots"]).split(",").filter(Boolean) : [],
   };
 }
@@ -191,16 +207,22 @@ export function runCli(argv) {
     }
 
     const ir = buildClaudeMigrationIr(buildIrOptions(flags));
-    const mode = flags.mode || "plugin-bundle";
+    const mode = parseEnumFlag(flags.mode, "mode", ["plugin-bundle", "dual-harness", "both"], "plugin-bundle");
+    const memoryMode = parseEnumFlag(
+      flags["memory-mode"],
+      "memory-mode",
+      ["plugin-bundle", "project-excluded", "both", "off"],
+      "plugin-bundle",
+    );
     const result = { mode, stagingDir: ctx.stagingDir };
 
     if (mode === "plugin-bundle" || mode === "both") {
       result.pluginBundle = emitPluginBundle(ir, {
         stagingDir: ctx.stagingDir,
-        pluginName: flags["plugin-name"] || "migrated-claude-kit",
-        mcpPluginName: flags["mcp-plugin-name"] || "migrated-claude-mcp",
+        pluginName: flags["plugin-name"] || DEFAULT_CORE_PLUGIN_NAME,
+        mcpPluginName: flags["mcp-plugin-name"] || DEFAULT_MCP_PLUGIN_NAME,
         splitSecretMcps: !flags["single-plugin"],
-        memoryMode: flags["memory-mode"] || "plugin-bundle",
+        memoryMode,
         projectOverlaysDir: ctx.projectOverlaysDir,
         smokeWorkspace: ctx.smokeWorkspace,
         prepareSmokeWorkspace: Boolean(flags["prepare-smoke-workspace"]),

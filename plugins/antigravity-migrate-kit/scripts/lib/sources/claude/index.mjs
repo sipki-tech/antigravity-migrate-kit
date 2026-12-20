@@ -1,5 +1,6 @@
 // Unified Claude Code -> Canonical Migration IR orchestrator.
 
+import { DEFAULT_CORE_PLUGIN_NAME, DEFAULT_MCP_PLUGIN_NAME } from "../../constants.mjs";
 import { convertClaudeAgents } from "./agents.mjs";
 import { discoverClaudeEnvironment } from "./discover.mjs";
 import { convertClaudeHooks } from "./hooks.mjs";
@@ -41,11 +42,15 @@ export function buildClaudeMigrationIr(opts = {}) {
     dedupeMode: opts.mcpDedupe || "auto",
     includeHomeProjectMcps: opts.includeHomeProjectMcps !== false,
     enableLocalBins: Boolean(opts.enableLocalBins),
-    mcpPluginName: opts.mcpPluginName || "migrated-claude-mcp",
+    pluginName: opts.pluginName || DEFAULT_CORE_PLUGIN_NAME,
+    mcpPluginName: opts.mcpPluginName || DEFAULT_MCP_PLUGIN_NAME,
+    splitSecretMcps: opts.splitSecretMcps !== false,
     extraMcps: pluginsV2.extraMcps,
   });
 
-  const permissions = convertClaudePermissions(discovery);
+  const permissions = convertClaudePermissions(discovery, {
+    mcpServerNameMap: mcps.serverNameMap,
+  });
 
   const memory = convertClaudeAutoMemory(discovery, {
     memoryMaxAgeDays: opts.memoryMaxAgeDays,

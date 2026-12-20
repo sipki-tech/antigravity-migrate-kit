@@ -8,15 +8,30 @@
 import fs from "node:fs";
 import path from "node:path";
 import { LIMITS } from "../../constants.mjs";
-import { isPathInside, readTextUtf8, slugifyKebab } from "../../fs-safe.mjs";
+import { isPathInside, readTextUtf8, slugifyKebab, statFollowingSymlink } from "../../fs-safe.mjs";
 import { composeMarkdown, splitFrontmatter } from "../../parsers/frontmatter.mjs";
 import { detectSemanticPortSignals, splitOversizedMarkdown } from "../../parsers/markdown.mjs";
 import { assertPathNotHardBlocked } from "../../security/allowlist.mjs";
 
-function rewriteClaudePathVars(text) {
-  return String(text || "")
+function escapeRegExp(s) {
+  return String(s || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function rewriteClaudePathVars(text, kebabName = null) {
+  let out = String(text || "")
     .replace(/\$\{CLAUDE_SKILL_DIR\}\//g, "")
-    .replace(/\$\{CLAUDE_SKILL_DIR\}/g, ".")
+    .replace(/\$\{CLAUDE_SKILL_DIR\}/g, ".");
+
+  if (kebabName) {
+    const selfSkillRe = new RegExp(
+      `\\$\\{CLAUDE_PLUGIN_ROOT\\}\\/(?:\\.claude\\/)?skills\\/${escapeRegExp(kebabName)}\\/`,
+      "g",
+    );
+    out = out.replace(selfSkillRe, "");
+  }
+
+  return out
+    .replace(/\$\{CLAUDE_PLUGIN_ROOT\}\/\.claude\/(skills|agents|rules|scripts|references)\//g, "../../$1/")
     .replace(/\$\{CLAUDE_PLUGIN_ROOT\}\//g, "../../")
     .replace(/\$\{CLAUDE_PLUGIN_ROOT\}/g, "../..")
     .replace(/\$\{CLAUDE_PROJECT_DIR\}\//g, "")
@@ -31,43 +46,58 @@ function buildDescription(data, fallbackName) {
   return `Migrated Claude Code skill "${fallbackName}".`;
 }
 
-function walkCommands(dir, relPrefix = "", out = []) {
+function walkCommands(dir, relPrefix = "", out = [], visitedDirs = new Set()) {
   if (!fs.existsSync(dir)) return out;
-  const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+  const dirInfo = statFollowingSymlink(dir);
+  if (!dirInfo || !dirInfo.stat.isDirectory()) return out;
+  const dirKey = `${dirInfo.stat.dev}:${dirInfo.stat.ino}`;
+  if (visitedDirs.has(dirKey)) return out;
+  visitedDirs.add(dirKey);
+
+  const entries = fs.readdirSync(dirInfo.realPath, { withFileTypes: true }).sort((a, b) =>
     a.name.localeCompare(b.name),
   );
   for (const entry of entries) {
     if (entry.name.startsWith(".")) continue;
-    const full = path.join(dir, entry.name);
+    const full = path.join(dirInfo.realPath, entry.name);
     const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) {
-      walkCommands(full, rel, out);
-    } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".md")) {
-      out.push({ full, rel });
+    const info = statFollowingSymlink(full);
+    if (!info) continue;
+    if (info.stat.isDirectory()) {
+      walkCommands(info.realPath, rel, out, visitedDirs);
+    } else if (info.stat.isFile() && entry.name.toLowerCase().endsWith(".md")) {
+      out.push({ full: info.realPath, rel });
     }
   }
+  visitedDirs.delete(dirKey);
   return out;
 }
 
-function maybeSynthesizeForkWorker(data, { scope, sourcePath, kebabName, synthesizedAgents }) {
-  const needsForkAgent =
-    data.context === "fork" ||
-    Boolean(data["allowed-tools"]) ||
-    Boolean(data["disallowed-tools"]);
-  if (!needsForkAgent) return null;
+function maybeSynthesizeForkWorker(data, { scope, sourcePath, kebabName, synthesizedAgents, warnings }) {
+  if (data.context === "fork") {
+    const companionAgentName = `${kebabName}-worker`;
+    synthesizedAgents.push({
+      scope,
+      sourcePath,
+      name: companionAgentName,
+      fromSkill: kebabName,
+      allowedToolsRaw: data["allowed-tools"] || null,
+      disallowedToolsRaw: data["disallowed-tools"] || null,
+      modelRaw: data.model || "inherit",
+      description: `Isolated worker subagent synthesized from Claude skill/command "${kebabName}" (context: fork).`,
+    });
+    return companionAgentName;
+  }
 
-  const companionAgentName = `${kebabName}-worker`;
-  synthesizedAgents.push({
-    scope,
-    sourcePath,
-    name: companionAgentName,
-    fromSkill: kebabName,
-    allowedToolsRaw: data["allowed-tools"] || null,
-    disallowedToolsRaw: data["disallowed-tools"] || null,
-    modelRaw: data.model || "inherit",
-    description: `Isolated worker subagent synthesized from Claude skill/command "${kebabName}" (context: fork / tool restrictions).`,
-  });
-  return companionAgentName;
+  if (data["allowed-tools"] || data["disallowed-tools"]) {
+    warnings.push({
+      code: "SKILL_TOOL_RESTRICTIONS_NOTED",
+      sourcePath,
+      name: kebabName,
+      message: `Skill "${kebabName}" declares allowed-tools/disallowed-tools without context: fork; Antigravity skills do not enforce per-skill tool whitelists natively.`,
+    });
+  }
+  return null;
 }
 
 function prependForkDelegationNote(body, companionAgentName) {
@@ -166,6 +196,24 @@ export function convertClaudeSkillsAndCommands(
         isPathInside(resolvedPath, sharedAgentsDir);
 
       if (isSharedAgentsSymlink && symlinksMode === "skip-shared") {
+        const sharedSkillMd = path.join(resolvedPath, "SKILL.md");
+        if (fs.existsSync(sharedSkillMd)) {
+          try {
+            const sharedParsed = splitFrontmatter(readTextUtf8(sharedSkillMd));
+            const sharedBytes = Buffer.byteLength(sharedParsed.body, "utf8");
+            if (sharedBytes > LIMITS.MAX_FILE_BYTES) {
+              warnings.push({
+                code: "SHARED_SKILL_OVER_24KB",
+                sourcePath: sharedSkillMd,
+                name: entry.name,
+                bytes: sharedBytes,
+                message: `Skipped shared skill "${entry.name}" in ~/.agents/skills/ is ${sharedBytes} B (> 24,000 B Antigravity truncation cap). Split it into references/ to prevent silent truncation.`,
+              });
+            }
+          } catch {
+            // Non-fatal.
+          }
+        }
         skipped.push({
           scope,
           name: entry.name,
@@ -197,6 +245,41 @@ export function convertClaudeSkillsAndCommands(
       const parsed = splitFrontmatter(raw);
       const kebabName = slugifyKebab(parsed.data.name || entry.name, slugifyKebab(entry.name));
 
+      // Handle non-symlink overlap with ~/.agents/skills/<kebabName> under --symlinks skip-shared!
+      if (!isSharedAgentsSymlink && sharedSkillSet.has(kebabName) && symlinksMode === "skip-shared") {
+        const sharedMd = sharedAgentsDir ? path.join(sharedAgentsDir, kebabName, "SKILL.md") : null;
+        if (sharedMd && fs.existsSync(sharedMd)) {
+          try {
+            const sharedParsed = splitFrontmatter(readTextUtf8(sharedMd));
+            const sharedBytes = Buffer.byteLength(sharedParsed.body, "utf8");
+            if (sharedBytes > LIMITS.MAX_FILE_BYTES) {
+              warnings.push({
+                code: "SHARED_SKILL_OVER_24KB",
+                sourcePath: sharedMd,
+                name: kebabName,
+                bytes: sharedBytes,
+                message: `Skipped overlapping skill "${kebabName}" in ~/.agents/skills/ is ${sharedBytes} B (> 24,000 B Antigravity truncation cap). Split it into references/ to prevent silent truncation.`,
+              });
+            }
+          } catch {
+            // Non-fatal.
+          }
+        }
+        skipped.push({
+          scope,
+          name: kebabName,
+          sourcePath: fullPath,
+          reason: "SKIP_SHARED_AGENTS_OVERLAP",
+          note: "Already present in ~/.agents/skills/ (skipped by --symlinks skip-shared to prevent co-loaded duplicate in CLI).",
+        });
+        warnings.push({
+          code: "SHARED_SKILL_SKIPPED_APP_CAVEAT",
+          sourcePath: fullPath,
+          message: `Skipped overlapping skill "${kebabName}" (present in ~/.agents/skills/); App 2.0 & IDE do not globally read ~/.agents/skills/.`,
+        });
+        continue;
+      }
+
       const collisionKey = `${scope}:${kebabName}`;
       if (seenNames.has(collisionKey)) {
         warnings.push({
@@ -213,7 +296,7 @@ export function convertClaudeSkillsAndCommands(
           code: "OVERLAP_AGENTS_SKILLS",
           sourcePath: fullPath,
           name: kebabName,
-          message: `Skill "${kebabName}" overlaps ~/.agents/skills/${kebabName}; materialized plugin copy takes precedence in CLI and adds App 2.0/IDE support.`,
+          message: `Skill "${kebabName}" overlaps ~/.agents/skills/${kebabName}; materialized plugin copy is co-loaded alongside ~/.agents/skills/ in CLI and adds App 2.0/IDE support.`,
         });
       } else if (isSymlink) {
         warnings.push({
@@ -240,9 +323,10 @@ export function convertClaudeSkillsAndCommands(
         sourcePath: skillMdPath,
         kebabName,
         synthesizedAgents,
+        warnings,
       });
 
-      let body = rewriteClaudePathVars(parsed.body);
+      let body = rewriteClaudePathVars(parsed.body, kebabName);
       body = prependForkDelegationNote(body, companionAgentName);
 
       const hasArgHints =
@@ -343,9 +427,10 @@ export function convertClaudeSkillsAndCommands(
         sourcePath: cmd.full,
         kebabName: flatName,
         synthesizedAgents,
+        warnings,
       });
 
-      let body = rewriteClaudePathVars(parsed.body);
+      let body = rewriteClaudePathVars(parsed.body, flatName);
       body = prependForkDelegationNote(body, companionAgentName);
 
       if (parsed.data["argument-hint"] || /\$ARGUMENTS\b|\$[0-9]\b/.test(body)) {

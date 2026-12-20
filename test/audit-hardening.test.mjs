@@ -68,7 +68,7 @@ describe("adversarial audit hardening regressions (all meta-payload-auditor bloc
     );
   });
 
-  it("redacts SSE query/URL-encoded/header/serverUrl/oauth secrets BEFORE wrapping with mcp-remote", () => {
+  it("redacts SSE query/URL-encoded/header/serverUrl BEFORE wrapping with mcp-remote, drops oauth on /sse, and redacts oauth on Streamable HTTP", () => {
     const headerFixture = ["live", "secret", "header", "12345678"].join("_");
     const oauthFixture = ["oauth", "client", "secret", "value", "999"].join("_");
     const sseUrl = ["https://user:p%40ss@api.example.com/v1/sse?", "api_key", "=abc%2B123%2Fdef%3D"].join("");
@@ -81,13 +81,25 @@ describe("adversarial audit hardening regressions (all meta-payload-auditor bloc
     assert.equal(res.supported, true);
     assert.equal(res.config.command, "npx");
     assert.equal("headers" in res.config, false);
+    assert.equal("oauth" in res.config, false, "stdio mcp-remote must not keep oauth block");
+    assert.ok(res.warnings.some((w) => w.code === "MCP_SSE_OAUTH_DROPPED"));
     assert.ok(res.config.args.includes("--header"));
-    assert.ok(res.variables.length >= 4);
+    assert.ok(res.variables.length >= 3);
     const serialized = JSON.stringify(res.config);
     assert.equal(serialized.includes("abc%2B123"), false);
     assert.equal(serialized.includes(headerFixture), false);
     assert.equal(serialized.includes(oauthFixture), false);
     assert.equal(serialized.includes("p%40ss"), false);
+
+    // Streamable HTTP keeps redacted oauth block with variables[]
+    const httpOauth = convertSingleMcpServer("http-oauth", {
+      type: "http",
+      url: "https://api.example.com/mcp",
+      oauth: { clientSecret: oauthFixture },
+    });
+    assert.equal(httpOauth.supported, true);
+    assert.equal(httpOauth.config.oauth.clientSecret, "${HTTP_OAUTH_OAUTH_CLIENTSECRET}");
+    assert.ok(httpOauth.variables.some((v) => v.name === "HTTP_OAUTH_OAUTH_CLIENTSECRET"));
 
     // Fallback query redaction when host contains ${VAR} (new URL throws)
     const dynUrl = ["https://${DYN_HOST}/mcp?", "token", "=rawsecret12345678"].join("");

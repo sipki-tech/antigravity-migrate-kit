@@ -299,7 +299,17 @@ function parseYamlLines(lines, startIdx, minIndent) {
 
 export function splitFrontmatter(raw) {
   const normalized = stripBom(String(raw || "")).replace(/\r\n/g, "\n");
-  const match = normalized.match(/^---\n([\s\S]*?)\n---(?:\n([\s\S]*))?$/);
+  // Handle empty frontmatter `---\n---` before any later `---` horizontal rules in the body!
+  const emptyMatch = normalized.match(/^---[ \t]*\n---[ \t]*(?:\n([\s\S]*))?$/);
+  if (emptyMatch) {
+    return {
+      hasFrontmatter: true,
+      frontmatterRaw: "",
+      data: {},
+      body: emptyMatch[1] !== undefined ? emptyMatch[1] : "",
+    };
+  }
+  const match = normalized.match(/^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n([\s\S]*))?$/);
   if (!match) {
     return {
       hasFrontmatter: false,
@@ -328,6 +338,8 @@ function formatYamlScalar(val, { forceQuote = false } = {}) {
     forceQuote ||
     s === "" ||
     /^[\s]|[\s]$/.test(s) ||
+    /^[-?]\s/.test(s) ||
+    /^(?:---|\.\.\.)$/.test(s) ||
     /[:#{}[\],&*?|>!%@`"'\\]/.test(s) ||
     /^(?:true|false|null|~|-?\d+(?:\.\d+)?)$/i.test(s);
   return needsQuote ? JSON.stringify(s) : s;

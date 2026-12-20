@@ -177,8 +177,12 @@ export function runAgy(args, { targetHome, cwd, timeoutMs = 30_000 } = {}) {
 
   const env = { ...process.env };
   if (targetHome) {
-    fs.mkdirSync(targetHome, { recursive: true });
-    env.HOME = path.resolve(targetHome);
+    if (isMutating) {
+      fs.mkdirSync(targetHome, { recursive: true });
+    }
+    if (isMutating || fs.existsSync(targetHome)) {
+      env.HOME = path.resolve(targetHome);
+    }
   }
 
   const res = spawnSync(bin, args, {

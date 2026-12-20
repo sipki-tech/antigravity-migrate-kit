@@ -10,6 +10,7 @@ import {
   KEBAB_RE,
   KNOWN_HOOK_EVENTS,
   LIMITS,
+  MCP_PREFIX_CHARSET_RE,
   NATIVE_AGENT_TOOLS,
   RESERVED_AGENT_NAMES,
   SEMVER_RE,
@@ -34,9 +35,12 @@ const FORBIDDEN_MANIFEST_KEYS = new Set([
   "interface",
 ]);
 
+const ALLOWED_TOP_DOT_DIRS = new Set([".antigravity-plugin", ".gemini-plugin"]);
+
 function walkAllEntries(rootDir) {
   const symlinks = [];
   const bomFiles = [];
+  const excludedBundleEntries = [];
   const walk = (dir, relBase) => {
     const entries = fs.readdirSync(dir, { withFileTypes: true });
     for (const entry of entries) {
@@ -46,6 +50,11 @@ function walkAllEntries(rootDir) {
       if (lst.isSymbolicLink()) {
         symlinks.push({ file: rel, target: fs.readlinkSync(full) });
         continue;
+      }
+      if (entry.name === ".DS_Store") continue;
+      const isAllowedTopDot = !relBase && ALLOWED_TOP_DOT_DIRS.has(entry.name);
+      if (!isAllowedTopDot && (entry.name.startsWith(".") || entry.name === "__pycache__")) {
+        excludedBundleEntries.push(rel);
       }
       if (lst.isDirectory()) {
         if (entry.name === ".git" || entry.name === "node_modules") continue;
@@ -63,7 +72,7 @@ function walkAllEntries(rootDir) {
     }
   };
   walk(rootDir, "");
-  return { symlinks, bomFiles };
+  return { symlinks, bomFiles, excludedBundleEntries };
 }
 
 function locateManifest(pluginDir) {
@@ -90,17 +99,26 @@ export function lintPluginBlindSpots(
     return { ok: false, errors, warnings };
   }
 
-  // 1. Symlinks & UTF-8 BOM scan
-  const { symlinks, bomFiles } = walkAllEntries(pluginDir);
+  // 1. Symlinks, UTF-8 BOM, and dot/__pycache__ Marketplace drop scan
+  const { symlinks, bomFiles, excludedBundleEntries } = walkAllEntries(pluginDir);
   for (const s of symlinks) {
     pushErr(
       s.file,
       "SYMLINK_FORBIDDEN",
-      `Symlink inside target (${s.file} -> ${s.target}) breaks agy 1.5.x (#1275/#1462/#1554/#1831).`,
+      `Symlink inside target (${s.file} -> ${s.target}) breaks agy 1.5.x–1.6.x (#1275/#1462/#1554/#1831).`,
     );
   }
   for (const b of bomFiles) {
     pushErr(b, "UTF8_BOM_FORBIDDEN", `UTF-8 BOM detected in ${b} (can cause silent empty plugin load).`);
+  }
+  if (!isWorkspaceAgentsDir && !dualHarness) {
+    for (const ex of excludedBundleEntries) {
+      pushWarn(
+        ex,
+        "BUNDLE_EXCLUDED_DOT_OR_PYCACHE",
+        `${ex} starts with "." or contains __pycache__ and is dropped from Marketplace bundles (agy 1.5.28+).`,
+      );
+    }
   }
 
   // 2. Dead plugin directories (commands/, workflows/)
@@ -113,6 +131,7 @@ export function lintPluginBlindSpots(
   }
 
   // 3. Strict plugin.json manifest validation (for plugins, not workspace .agents/ dirs)
+  let detectedPluginName = path.basename(pluginDir);
   if (!isWorkspaceAgentsDir) {
     const manifests = locateManifest(pluginDir);
     if (manifests.length === 0) {
@@ -125,6 +144,9 @@ export function lintPluginBlindSpots(
       const mfRel = path.relative(pluginDir, mfPath);
       try {
         const mf = parseStrictJson(fs.readFileSync(mfPath, "utf8"), mfRel);
+        if (typeof mf.name === "string" && mf.name.trim()) {
+          detectedPluginName = mf.name.trim();
+        }
         if (!mf.name || !KEBAB_RE.test(String(mf.name))) {
           pushErr(mfRel, "INVALID_PLUGIN_NAME", `Invalid plugin name "${mf.name}"; must be lowercase kebab-case.`);
         }
@@ -194,7 +216,7 @@ export function lintPluginBlindSpots(
       if (d.model !== undefined && !VALID_MODEL_TIERS.has(String(d.model))) {
         pushErr(relPath, "AGENT_INVALID_MODEL", `Invalid model "${d.model}"; must be one of inherit|flash_lite|flash|pro.`);
       } else if (d.model === "pro") {
-        pushWarn(relPath, "AGENT_PRO_DOWNGRADE_TRAP", 'model: "pro" downgrades Neon/Carbon sessions to Hydrogen; prefer "inherit".');
+        pushWarn(relPath, "AGENT_PRO_DOWNGRADE_TRAP", 'model: "pro" pins Helium xhigh / Hydrogen instead of inheriting the active session model; prefer "inherit".');
       }
       if (d.commandExecutionPolicy !== undefined && !VALID_EXEC_POLICIES.has(String(d.commandExecutionPolicy))) {
         pushErr(relPath, "AGENT_INVALID_EXEC_POLICY", `Invalid commandExecutionPolicy "${d.commandExecutionPolicy}".`);
@@ -357,7 +379,7 @@ export function lintPluginBlindSpots(
           for (const h of handlers) {
             if (!h || typeof h !== "object") continue;
             if (h.type === "prompt") {
-              pushErr("hooks.json", "HOOK_PROMPT_CRASHES", 'type: "prompt" crashes every tool call at runtime in agy 1.5.17–1.5.18.');
+              pushErr("hooks.json", "HOOK_PROMPT_CRASHES", 'type: "prompt" is unsupported (crashes agy 1.5.17–1.5.24; fails open with warning in 1.5.25+).');
             } else if (h.type !== "command") {
               pushErr("hooks.json", "HOOK_INVALID_TYPE", `Unsupported hook type "${h.type}".`);
             }
@@ -410,8 +432,37 @@ export function lintPluginBlindSpots(
         pushErr("mcp_config.json", "MCP_ROOT_VARIABLES", "variables[] must be declared per-server inside mcpServers.<name>, never at root.");
       }
       const servers = mcp.mcpServers && typeof mcp.mcpServers === "object" ? mcp.mcpServers : {};
+      let hasSecretSurface = false;
       for (const [sName, sCfg] of Object.entries(servers)) {
+        if (!isWorkspaceAgentsDir) {
+          const prefix = `mcp_${detectedPluginName}_${sName}_`;
+          if (!MCP_PREFIX_CHARSET_RE.test(prefix)) {
+            pushErr(
+              "mcp_config.json",
+              "MCP_PREFIX_INVALID_CHARSET",
+              `MCP server "${sName}" prefix "${prefix}" contains characters outside [A-Za-z0-9_-] (agy 1.5.25+ drops all its tools).`,
+            );
+          } else if (prefix.length >= LIMITS.MCP_PREFIX_MAX_LEN) {
+            pushErr(
+              "mcp_config.json",
+              "MCP_PREFIX_EXCEEDS_64",
+              `MCP server "${sName}" prefix "${prefix}" is ${prefix.length} chars (>= 64; 0 chars remain for tool names).`,
+            );
+          } else if (prefix.length > LIMITS.MCP_PREFIX_WARN_LEN) {
+            pushWarn(
+              "mcp_config.json",
+              "MCP_PREFIX_EXCEEDS_32",
+              `MCP server "${sName}" prefix "${prefix}" is ${prefix.length} chars (> 32; fails agy plugin validate --strict).`,
+            );
+          }
+        }
         if (!sCfg || typeof sCfg !== "object") continue;
+        if (
+          (sCfg.headers && Object.keys(sCfg.headers).length > 0) ||
+          (sCfg.env && Object.keys(sCfg.env).length > 0)
+        ) {
+          hasSecretSurface = true;
+        }
         if ("type" in sCfg) {
           pushErr("mcp_config.json", "MCP_FORBIDDEN_TYPE", `MCP "${sName}" has forbidden Claude key "type".`);
         }
@@ -442,6 +493,20 @@ export function lintPluginBlindSpots(
           }
         }
       }
+      if (process.platform !== "win32" && hasSecretSurface) {
+        try {
+          const mode = fs.statSync(mcpPath).mode & 0o777;
+          if ((mode & 0o077) !== 0) {
+            pushWarn(
+              "mcp_config.json",
+              "MCP_PERMISSIONS_TOO_OPEN",
+              `mcp_config.json has mode 0${mode.toString(8)} with headers/env configured; restrict to 0600 (agy 1.5.29+).`,
+            );
+          }
+        } catch {
+          // Ignore stat failures.
+        }
+      }
     } catch (err) {
       pushErr("mcp_config.json", "INVALID_MCP_JSON", err.message);
     }
@@ -464,10 +529,69 @@ export function lintPluginBlindSpots(
           if (pcfg.delivery && !VALID_AUTH_DELIVERIES.has(pcfg.delivery)) {
             pushErr("auth.json", "AUTH_INVALID_DELIVERY", `auth.json provider "${pid}" has invalid delivery "${pcfg.delivery}".`);
           }
+          if (pcfg.additionalAllowedUnauthenticatedHTTPHosts !== undefined) {
+            const hosts = pcfg.additionalAllowedUnauthenticatedHTTPHosts;
+            if (!Array.isArray(hosts) || hosts.some((h) => typeof h !== "string" || !h.trim())) {
+              pushErr(
+                "auth.json",
+                "AUTH_INVALID_UNAUTH_HOSTS",
+                `auth.json provider "${pid}" additionalAllowedUnauthenticatedHTTPHosts must be a non-empty string[].`,
+              );
+            }
+          }
+          if (pcfg.type === "oauth2" && pcfg.oauth2 && typeof pcfg.oauth2 === "object") {
+            for (const urlField of ["authorizeUrl", "tokenUrl"]) {
+              const rawUrl = pcfg.oauth2[urlField];
+              if (typeof rawUrl === "string" && rawUrl.trim() && !/^https:\/\//i.test(rawUrl.trim())) {
+                pushErr(
+                  "auth.json",
+                  "AUTH_INSECURE_OAUTH_URL",
+                  `auth.json provider "${pid}" oauth2.${urlField} must use https://.`,
+                );
+              }
+            }
+          }
         }
       }
     } catch (err) {
       pushErr("auth.json", "INVALID_AUTH_JSON", err.message);
+    }
+  }
+
+  // 10. themes/*.json validation (agy 1.6.0+)
+  const themesDir = path.join(pluginDir, "themes");
+  if (!isWorkspaceAgentsDir && fs.existsSync(themesDir) && fs.statSync(themesDir).isDirectory()) {
+    const themeEntries = fs.readdirSync(themesDir, { withFileTypes: true });
+    let themeCount = 0;
+    for (const ent of themeEntries) {
+      if (ent.name === ".DS_Store" || ent.name.startsWith(".")) continue;
+      const full = path.join(themesDir, ent.name);
+      const rel = `themes/${ent.name}`;
+      if (ent.isDirectory()) {
+        pushWarn(rel, "THEME_NESTED_DIR", "themes/ is scanned flat (1 level); subdirectories are never loaded.");
+        continue;
+      }
+      if (!ent.name.toLowerCase().endsWith(".json")) {
+        pushWarn(rel, "THEME_NON_JSON", "Non-.json file in themes/ is never loaded.");
+        continue;
+      }
+      themeCount += 1;
+      const sz = fs.statSync(full).size;
+      if (sz > 65_536) {
+        pushErr(rel, "THEME_EXCEEDS_64KB", `Theme file (${sz} B) exceeds 65,536 B limit.`);
+        continue;
+      }
+      try {
+        const parsed = parseJsonc(readTextUtf8(full), rel);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          pushErr(rel, "THEME_INVALID_JSON", "Theme file must be a JSON object.");
+        }
+      } catch (err) {
+        pushErr(rel, "THEME_INVALID_JSON", err.message);
+      }
+    }
+    if (themeCount > 32) {
+      pushWarn("themes/", "THEME_COUNT_EXCEEDS_32", `Found ${themeCount} theme files; Antigravity loads at most 32.`);
     }
   }
 

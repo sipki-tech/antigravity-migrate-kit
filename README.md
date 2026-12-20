@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img alt="Antigravity agy 1.5.18+" src="https://img.shields.io/badge/Antigravity-agy%201.5.18%2B-38BDF8?style=flat-square&logo=google&logoColor=white" />
+  <img alt="Antigravity agy 1.6.1+" src="https://img.shields.io/badge/Antigravity-agy%201.6.1%2B-38BDF8?style=flat-square&logo=google&logoColor=white" />
   <img alt="Node.js 20+" src="https://img.shields.io/badge/Node.js-20%2B-339933?style=flat-square&logo=node.js&logoColor=white" />
   <img alt="Zero Dependencies" src="https://img.shields.io/badge/Dependencies-Zero-A855F7?style=flat-square" />
   <img alt="License MIT" src="https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square" />
@@ -15,9 +15,9 @@
 
 # antigravity-migrate-kit
 
-**Sandbox-first full audit, AST/YAML/JSON migration, dual-harness generator, and SHA-256 rollback** from **Claude Code** (`~/.claude/`, `~/.claude.json`, `.claude/`) to **Google Antigravity** (`agy 1.5.18+`).
+**Sandbox-first full audit, AST/YAML/JSON migration, dual-harness generator, and SHA-256 rollback** from **Claude Code** (`~/.claude/`, `~/.claude.json`, `.claude/`) to **Google Antigravity** (`agy 1.5.18–1.6.1+`).
 
-Built with **zero runtime dependencies** (Node.js >= 20 built-ins only) and designed to eliminate every verified `agy 1.5.17–1.5.18` runtime trap that breaks naive copy scripts and symlink bridges.
+Built with **zero runtime dependencies** (Node.js >= 20 built-ins only) and designed to eliminate every verified `agy 1.5.17–1.6.1` runtime trap that breaks naive copy scripts and symlink bridges.
 
 ---
 
@@ -33,8 +33,8 @@ Built with **zero runtime dependencies** (Node.js >= 20 built-ins only) and desi
 
 1. **Read-Only Allowlist Discovery (`audit`)** — Strictly allowlists portable paths/keys and hard-blocks `.credentials.json`, `daemon/control.key`, `backups/`, `.heapsnapshot`, `history.jsonl`, and `oauthAccount`.
 2. **Sandbox-First Rehearsal (`--sandbox <dir>`)** — Uses `HOME=<sandbox>/home` for `agy plugin install/list/uninstall` and `<sandbox>/workspace/.agents/plugins/` for live smoke checks. **Zero bytes written to real `~/.gemini/`** until explicit `--live` promotion.
-3. **Smart Split Bundle (`migrated-claude-kit` + `migrated-claude-mcp`)** — Keeps secret-free skills, agents, rules, and MCPs enabled immediately while isolating `variables[]`-bearing MCP servers into a dedicated plugin awaiting `/plugin` Keychain setup.
-4. **3-Gate Verification (`verify`)** — Runs `agy plugin validate --strict --json`, a built-in blind-spot linter (19 native tools, zero `grep_search`, zero `{a,b}` globs, zero `type: "prompt"`, `NO_TOOL_CALL` + `isStopContinuation`, `/sse` check, `auth.json` check, 24 KB / 20k-token budgets, zero BOM/symlinks), and a **Zero-Secret Leak Gate**.
+3. **Smart Split Bundle (`claude-kit` + `claude-mcp`)** — Short 10-char default plugin names leave 16 chars for MCP server names under Antigravity's strict `32`-char `mcp_<plugin>_<server>_` prefix cap (with deterministic auto-shortening for longer names), keep secret-free skills/agents/rules/MCPs enabled immediately, and isolate `variables[]`-bearing MCP servers into `claude-mcp` (`0600` permissions) awaiting `/plugin` Keychain setup.
+4. **3-Gate Verification (`verify`)** — Runs `agy plugin validate --strict --json`, a built-in blind-spot linter (19 native tools, zero `grep_search`, zero `{a,b}` globs, zero `type: "prompt"`, `NO_TOOL_CALL` + `isStopContinuation`, `/sse` & 32/64-char MCP prefix & `0600` checks, dot/`__pycache__` warnings, `themes/*.json` & `auth.json` checks, 24 KB / 20k-token budgets, zero BOM/symlinks), and a **Zero-Secret Leak Gate** (including `.env*`, shell/YAML, and streaming scans for large text files).
 5. **SHA-256 Verified Rollback (`rollback`)** — Snapshots prior state outside `agy acp`-wiped `plugin_data/` (`#1875`) and restores idempotently with hash verification.
 
 ---

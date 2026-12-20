@@ -13,7 +13,10 @@ function hasGlobChars(str) {
  * Translates one Claude permission rule string into either a safe Antigravity CLI rule
  * or a PreToolUse guard specification.
  */
-export function translatePermissionRule(rawRule, { bucket = "allow", teamShared = false } = {}) {
+export function translatePermissionRule(
+  rawRule,
+  { bucket = "allow", teamShared = false, mcpServerNameMap = {} } = {},
+) {
   const rule = String(rawRule || "").trim();
   if (!rule) return { kind: "ignore", original: rule };
 
@@ -27,9 +30,20 @@ export function translatePermissionRule(rawRule, { bucket = "allow", teamShared 
     const sep = rest.indexOf("__");
     const srv = sep === -1 ? rest : rest.slice(0, sep);
     const tool = sep === -1 ? "*" : rest.slice(sep + 2) || "*";
-    const translated = `mcp(${srv}/${tool})`;
+    const mapped = mcpServerNameMap?.[srv] || null;
+    const effectiveSrv = mapped ? `${mapped.targetPlugin}_${mapped.renamed}` : srv;
+    const translated = `mcp(${effectiveSrv}/${tool})`;
     if (forceHook) {
-      return { kind: "hook-guard", bucket, original: rule, matchType: "mcp", server: srv, tool };
+      return {
+        kind: "hook-guard",
+        bucket,
+        original: rule,
+        matchType: "mcp",
+        server: srv,
+        renamedServer: mapped?.renamed || null,
+        targetPlugin: mapped?.targetPlugin || null,
+        tool,
+      };
     }
     return { kind: "cli-setting", bucket, original: rule, translated };
   }
@@ -122,7 +136,7 @@ export function translatePermissionRule(rawRule, { bucket = "allow", teamShared 
   };
 }
 
-export function convertClaudePermissions(discovery) {
+export function convertClaudePermissions(discovery, { mcpServerNameMap = {} } = {}) {
   const cliSettingsPatch = { allow: [], ask: [], deny: [] };
   const globalHookGuards = [];
   const projectHookGuards = [];
@@ -136,7 +150,7 @@ export function convertClaudePermissions(discovery) {
     for (const bucket of ["deny", "ask", "allow"]) {
       const list = Array.isArray(perms[bucket]) ? perms[bucket] : [];
       for (const rawRule of list) {
-        const res = translatePermissionRule(rawRule, { bucket, teamShared });
+        const res = translatePermissionRule(rawRule, { bucket, teamShared, mcpServerNameMap });
         if (res.warning) {
           warnings.push({ code: "PERMISSION_SEMANTIC_SHIFT", sourceLabel, rule: rawRule, message: res.warning });
         }

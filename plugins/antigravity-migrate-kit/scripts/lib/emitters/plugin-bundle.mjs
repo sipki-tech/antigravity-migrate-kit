@@ -1,12 +1,17 @@
-// Plugin bundle emitter: generates migrated-claude-kit (+ optional migrated-claude-mcp
+// Plugin bundle emitter: generates claude-kit (+ optional claude-mcp
 // when MCP servers require variables[]), MIGRATION_SETUP.md, ai-queue.json, and
 // optional workspace/.agents/plugins/ smoke-test copy.
 
 import fs from "node:fs";
 import path from "node:path";
-import { PLUGIN_VERSION } from "../constants.mjs";
+import {
+  DEFAULT_CORE_PLUGIN_NAME,
+  DEFAULT_MCP_PLUGIN_NAME,
+  PLUGIN_VERSION,
+} from "../constants.mjs";
 import {
   ensureDirSafe,
+  removePathSafe,
   safeCopyDirectoryMaterialized,
   slugifyKebab,
   writeJsonAtomic,
@@ -52,6 +57,17 @@ function buildSetupChecklistMarkdown(ir, emittedPlugins, { splitSecretMcps }) {
       lines.push(
         `| \`${item.variable}\` | \`${splitSecretMcps ? item.targetPlugin : emittedPlugins[0].name}\` | \`${item.server}\` | ${item.redactedFields.join(", ") || item.sourceLabel} |`,
       );
+    }
+    lines.push("");
+  }
+
+  if (ir.mcps.renamedServers?.length > 0) {
+    lines.push("## Auto-Shortened MCP Server Names (Antigravity 32-Char Prefix Cap)");
+    lines.push("");
+    lines.push("| Original Name | Renamed Server | Target Plugin | Prefix Length (`<= 32`) |");
+    lines.push("|---|---|---|---|");
+    for (const r of ir.mcps.renamedServers) {
+      lines.push(`| \`${r.original}\` | \`${r.renamed}\` | \`${r.targetPlugin}\` | ${r.prefixLength} |`);
     }
     lines.push("");
   }
@@ -123,8 +139,8 @@ export function emitPluginBundle(
   ir,
   {
     stagingDir,
-    pluginName = "migrated-claude-kit",
-    mcpPluginName = "migrated-claude-mcp",
+    pluginName = DEFAULT_CORE_PLUGIN_NAME,
+    mcpPluginName = DEFAULT_MCP_PLUGIN_NAME,
     splitSecretMcps = true,
     memoryMode = "plugin-bundle",
     projectOverlaysDir = null,
@@ -133,11 +149,14 @@ export function emitPluginBundle(
     writePolicy = {},
   },
 ) {
-  const safeCoreName = slugifyKebab(pluginName, "migrated-claude-kit");
-  const safeMcpName = slugifyKebab(mcpPluginName, "migrated-claude-mcp");
+  const safeCoreName = slugifyKebab(pluginName, DEFAULT_CORE_PLUGIN_NAME);
+  const safeMcpName = slugifyKebab(mcpPluginName, DEFAULT_MCP_PLUGIN_NAME);
 
   ensureDirSafe(stagingDir, writePolicy);
   const coreDir = path.join(stagingDir, safeCoreName);
+  const mcpDir = path.join(stagingDir, safeMcpName);
+  if (fs.existsSync(coreDir)) removePathSafe(coreDir, writePolicy);
+  if (fs.existsSync(mcpDir)) removePathSafe(mcpDir, writePolicy);
   ensureDirSafe(coreDir, writePolicy);
 
   // 1. Rules
@@ -167,6 +186,7 @@ export function emitPluginBundle(
       const st = safeCopyDirectoryMaterialized(sk.sourceDir, destSkillDir, {
         writePolicy,
         skipRelativePaths: new Set(["SKILL.md"]),
+        skipDotEntries: true,
       });
       copyStats.copiedSupportFiles += st.copiedFiles;
       copyStats.skippedBrokenSymlinks.push(...st.skippedBrokenSymlinks);
@@ -239,7 +259,7 @@ export function emitPluginBundle(
       writeJsonAtomic(
         path.join(coreDir, "mcp_config.json"),
         { mcpServers: ir.mcps.secretFreeGlobal },
-        { writePolicy },
+        { mode: 0o600, writePolicy },
       );
     }
   } else if (hasSecretFree || hasSecretBearing) {
@@ -251,7 +271,7 @@ export function emitPluginBundle(
           ...ir.mcps.secretBearingGlobal,
         },
       },
-      { writePolicy },
+      { mode: 0o600, writePolicy },
     );
   }
 
@@ -285,7 +305,6 @@ export function emitPluginBundle(
   });
 
   if (splitSecretMcps && hasSecretBearing) {
-    const mcpDir = path.join(stagingDir, safeMcpName);
     ensureDirSafe(mcpDir, writePolicy);
     writeTextAtomic(path.join(mcpDir, "assets/logo.svg"), buildMigratedLogoSvg("#F59E0B"), {
       writePolicy,
@@ -293,7 +312,7 @@ export function emitPluginBundle(
     writeJsonAtomic(
       path.join(mcpDir, "mcp_config.json"),
       { mcpServers: ir.mcps.secretBearingGlobal },
-      { writePolicy },
+      { mode: 0o600, writePolicy },
     );
     writeJsonAtomic(
       path.join(mcpDir, "plugin.json"),

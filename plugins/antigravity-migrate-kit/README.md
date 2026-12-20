@@ -1,6 +1,6 @@
 # Migrate Kit (`antigravity-migrate-kit`)
 
-Sandbox-first full audit, AST/YAML/JSON migration, dual-harness generator, and SHA-256 hash-verified rollback from **Claude Code** to **Google Antigravity (`agy 1.5.18+`)**.
+Sandbox-first full audit, AST/YAML/JSON migration, dual-harness generator, and SHA-256 hash-verified rollback from **Claude Code** to **Google Antigravity (`agy 1.5.18–1.6.1+`)**.
 
 ## Included Components
 
@@ -15,6 +15,6 @@ Sandbox-first full audit, AST/YAML/JSON migration, dual-harness generator, and S
 
 ## Safety Guarantees
 
-- Never reads `.credentials.json`, `daemon/control.key`, `backups/`, `.heapsnapshot`, `history.jsonl`, or `oauthAccount`.
-- Never writes literal secrets — extracts MCP credentials to per-server `variables[]` and splits secret-bearing servers into `migrated-claude-mcp` so `migrated-claude-kit` installs enabled immediately.
+- Never reads `.credentials.json`, `.env*` (except `.env.example`/`.sample`/`.template`), `daemon/control.key`, `backups/`, `.heapsnapshot`, `history.jsonl`, or `oauthAccount`.
+- Never writes literal secrets — extracts MCP credentials to per-server `variables[]` (`0600` permissions on `mcp_config.json`) and splits secret-bearing servers into `claude-mcp` so `claude-kit` installs enabled immediately with `mcp_<plugin>_<server>_` prefixes `<= 32` chars.
 - Rehearses in `--sandbox <dir>` (`HOME=<sandbox>/home`) before any explicit `--live` write to global `~/.gemini/`.

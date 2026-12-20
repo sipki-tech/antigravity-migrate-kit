@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import path from "node:path";
 import { after, describe, it } from "node:test";
 import { assertSafeWritePath, getRealUserHome } from "../plugins/antigravity-migrate-kit/scripts/lib/fs-safe.mjs";
@@ -115,5 +116,47 @@ describe("security: allowlist, hard-blocks, real-home write-guard, secret redact
     const cleanScan = scanTreeForSecrets(cleanDir);
     assert.equal(cleanScan.ok, true);
     assert.equal(cleanScan.leaks.length, 0);
+  });
+
+  it("blocks .env* (allowing .env.example), catches .env/YAML secrets, scans >2MB text files, and handles MCP variable collisions/cwd", () => {
+    assert.throws(() => assertPathNotHardBlocked("/repo/.env"), SecurityBlockError);
+    assert.throws(() => assertPathNotHardBlocked("/repo/.env.production"), SecurityBlockError);
+    assert.doesNotThrow(() => assertPathNotHardBlocked("/repo/.env.example"));
+    assert.doesNotThrow(() => assertPathNotHardBlocked("/repo/.env.template"));
+
+    // Preserve pre-existing variables[], avoid name collision (_2), scan command, warn on cwd
+    const dupValA = ["synthetic", "tok", "alpha", "123456"].join("_");
+    const dupValB = ["synthetic", "tok", "beta", "654321"].join("_");
+    const ext = extractSecretsFromMcpServer("svc", {
+      command: "${env:CUSTOM_BIN}",
+      cwd: "${env:PROJECT_WORKDIR}",
+      variables: [{ name: "EXISTING_VAR", title: "Existing", description: "Keep me" }],
+      headers: { Authorization: `Bearer ${dupValA}` },
+      env: { AUTH_TOKEN: dupValB },
+    });
+    const varNames = ext.variables.map((v) => v.name);
+    assert.ok(varNames.includes("EXISTING_VAR"), "must preserve pre-existing variables[]");
+    assert.ok(varNames.includes("CUSTOM_BIN"), "must extract ${env:...} from command");
+    assert.ok(varNames.includes("SVC_AUTH_TOKEN"));
+    assert.ok(varNames.includes("SVC_AUTH_TOKEN_2"), `expected collision suffix _2 in ${varNames}`);
+    assert.ok(ext.warnings.some((w) => w.code === "MCP_ENV_IN_CWD_UNSUPPORTED"));
+
+    // Gate 3: shell/YAML assignment detection + >2MB streaming text scan
+    const bigStage = path.join(sb.root, "big-scan-stage");
+    fs.mkdirSync(bigStage, { recursive: true });
+    const fakeGhTok = ["synthetic", "github", "secret", "999999"].join("_");
+    const bigText =
+      "# Large log file\n" +
+      "const ok = process.env.GITHUB_TOKEN;\n" +
+      '{"max_tokens": "1234567890"}\n' +
+      "a".repeat(2_200_000) +
+      `\nexport GITHUB_TOKEN="${fakeGhTok}"\n`;
+    fs.writeFileSync(path.join(bigStage, "large-notes.md"), bigText);
+    const bigScan = scanTreeForSecrets(bigStage);
+    assert.equal(bigScan.ok, false);
+    assert.ok(
+      bigScan.leaks.some((l) => l.rule === "literal-env-secret:GITHUB_TOKEN"),
+      JSON.stringify(bigScan.leaks),
+    );
   });
 });

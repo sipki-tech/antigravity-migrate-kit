@@ -137,6 +137,19 @@ function addVariable(variablesMap, name, title, description) {
   if (!variablesMap.has(name)) {
     variablesMap.set(name, { name, title, description });
   }
+  return name;
+}
+
+function allocateVariable(variablesMap, baseName, title, description) {
+  if (!variablesMap.has(baseName)) {
+    variablesMap.set(baseName, { name: baseName, title, description });
+    return baseName;
+  }
+  let idx = 2;
+  while (variablesMap.has(`${baseName}_${idx}`)) idx += 1;
+  const uniqueName = `${baseName}_${idx}`;
+  variablesMap.set(uniqueName, { name: uniqueName, title, description });
+  return uniqueName;
 }
 
 function rewriteClaudeEnvPlaceholders(str, serverName, variablesMap, redactedLocations, field) {
@@ -167,10 +180,9 @@ function sanitizeUrlString(rawUrl, fieldName, serverName, variablesMap, redacted
   // 1. Userinfo password (works even when host contains ${VAR} and new URL() would throw!)
   u = u.replace(/^(https?:\/\/[^/:@\s]+:)([^@\s]+)(@)/i, (full, pre, rawPass, at) => {
     if (PLACEHOLDER_ONLY_RE.test(rawPass)) return full;
-    const varName = toEnvVarName(serverName, "URL_PASSWORD");
-    addVariable(
+    const varName = allocateVariable(
       variablesMap,
-      varName,
+      toEnvVarName(serverName, "URL_PASSWORD"),
       `${serverName} URL Password`,
       `Redacted URL password from MCP server "${serverName}".`,
     );
@@ -203,10 +215,9 @@ function sanitizeUrlString(rawUrl, fieldName, serverName, variablesMap, redacted
         }
         const reason = detectSecretInValue(decodedVal, decodedKey);
         if (reason) {
-          const varName = toEnvVarName(serverName, decodedKey);
-          addVariable(
+          const varName = allocateVariable(
             variablesMap,
-            varName,
+            toEnvVarName(serverName, decodedKey),
             `${serverName} ${decodedKey}`,
             `Redacted query credential "${decodedKey}" from MCP server "${serverName}" URL.`,
           );
@@ -232,6 +243,48 @@ export function extractSecretsFromMcpServer(serverName, cfg) {
   const sanitized = structuredClone(cfg || {});
   const variablesMap = new Map();
   const redactedLocations = [];
+  const warnings = [];
+
+  // Preserve any pre-existing variables[] definitions on the server config.
+  if (Array.isArray(sanitized.variables)) {
+    for (const v of sanitized.variables) {
+      if (v && typeof v === "object" && typeof v.name === "string" && v.name.trim()) {
+        addVariable(
+          variablesMap,
+          v.name.trim(),
+          typeof v.title === "string" && v.title.trim() ? v.title.trim() : `${serverName}: ${v.name.trim()}`,
+          typeof v.description === "string" ? v.description : "",
+        );
+      }
+    }
+  }
+
+  // 0. Command & cwd placeholder checks
+  if (typeof sanitized.command === "string") {
+    sanitized.command = rewriteClaudeEnvPlaceholders(
+      sanitized.command,
+      serverName,
+      variablesMap,
+      redactedLocations,
+      "command",
+    );
+  }
+  if (typeof sanitized.cwd === "string") {
+    const cwdEnvRe = /\$\{(?:env:)?([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}/g;
+    let m;
+    while ((m = cwdEnvRe.exec(sanitized.cwd)) !== null) {
+      const vn = m[1];
+      if (vn === "PLUGIN_ROOT" || vn === "PLUGIN_DATA" || vn === "CLAUDE_PLUGIN_ROOT" || vn === "CLAUDE_PLUGIN_DATA") {
+        continue;
+      }
+      warnings.push({
+        code: "MCP_ENV_IN_CWD_UNSUPPORTED",
+        server: serverName,
+        message: `MCP server "${serverName}" uses \${${vn}} in "cwd"; Antigravity does not expand user variables inside cwd.`,
+      });
+      break;
+    }
+  }
 
   // 1. Headers
   if (sanitized.headers && typeof sanitized.headers === "object") {
@@ -247,13 +300,12 @@ export function extractSecretsFromMcpServer(serverName, cfg) {
       const reason = detectSecretInValue(val, hk);
       if (reason) {
         const authMatch = val.match(AUTH_SCHEME_RE);
-        const varName = toEnvVarName(
-          serverName,
-          authMatch && hk.toLowerCase() === "authorization" ? "AUTH_TOKEN" : hk,
-        );
-        addVariable(
+        const varName = allocateVariable(
           variablesMap,
-          varName,
+          toEnvVarName(
+            serverName,
+            authMatch && hk.toLowerCase() === "authorization" ? "AUTH_TOKEN" : hk,
+          ),
           `${serverName} ${hk}`,
           `Redacted credential from MCP server "${serverName}" header "${hk}". Enter in /plugin.`,
         );
@@ -282,10 +334,9 @@ export function extractSecretsFromMcpServer(serverName, cfg) {
       );
       const reason = detectSecretInValue(val, ek);
       if (reason) {
-        const varName = toEnvVarName(serverName, ek);
-        addVariable(
+        const varName = allocateVariable(
           variablesMap,
-          varName,
+          toEnvVarName(serverName, ek),
           `${serverName} ${ek}`,
           `Redacted secret from MCP server "${serverName}" env "${ek}". Enter in /plugin.`,
         );
@@ -323,10 +374,9 @@ export function extractSecretsFromMcpServer(serverName, cfg) {
       );
       const reason = detectSecretInValue(val, ok);
       if (reason) {
-        const varName = toEnvVarName(serverName, `OAUTH_${ok}`);
-        addVariable(
+        const varName = allocateVariable(
           variablesMap,
-          varName,
+          toEnvVarName(serverName, `OAUTH_${ok}`),
           `${serverName} OAuth ${ok}`,
           `Redacted OAuth credential "${ok}" from MCP server "${serverName}".`,
         );
@@ -365,10 +415,9 @@ export function extractSecretsFromMcpServer(serverName, cfg) {
         const flagVal = arg.slice(eqIdx + 1);
         const reason = detectSecretInValue(flagVal, flagKey);
         if (reason) {
-          const varName = toEnvVarName(serverName, flagKey);
-          addVariable(
+          const varName = allocateVariable(
             variablesMap,
-            varName,
+            toEnvVarName(serverName, flagKey),
             `${serverName} ${flagKey}`,
             `Redacted secret flag from MCP server "${serverName}" args.`,
           );
@@ -386,10 +435,9 @@ export function extractSecretsFromMcpServer(serverName, cfg) {
           const hReason = detectSecretInValue(hVal, hKey);
           if (hReason) {
             const authMatch = hVal.match(AUTH_SCHEME_RE);
-            const varName = toEnvVarName(serverName, hKey);
-            addVariable(
+            const varName = allocateVariable(
               variablesMap,
-              varName,
+              toEnvVarName(serverName, hKey),
               `${serverName} ${hKey}`,
               `Redacted secret header arg in MCP server "${serverName}".`,
             );
@@ -403,10 +451,9 @@ export function extractSecretsFromMcpServer(serverName, cfg) {
         const reason = detectSecretInValue(arg, prevFlag);
         if (reason) {
           const flagKey = prevFlag.replace(/^-+/, "");
-          const varName = toEnvVarName(serverName, flagKey);
-          addVariable(
+          const varName = allocateVariable(
             variablesMap,
-            varName,
+            toEnvVarName(serverName, flagKey),
             `${serverName} ${flagKey}`,
             `Redacted secret arg after "${prevFlag}" in MCP server "${serverName}".`,
           );
@@ -418,10 +465,9 @@ export function extractSecretsFromMcpServer(serverName, cfg) {
       // Raw positional token matching known prefixes or high-entropy.
       const rawReason = detectSecretInValue(arg, "");
       if (rawReason) {
-        const varName = toEnvVarName(serverName, `ARG_${i}_SECRET`);
-        addVariable(
+        const varName = allocateVariable(
           variablesMap,
-          varName,
+          toEnvVarName(serverName, `ARG_${i}_SECRET`),
           `${serverName} Secret Arg ${i}`,
           `Redacted positional secret arg from MCP server "${serverName}".`,
         );
@@ -443,29 +489,38 @@ export function extractSecretsFromMcpServer(serverName, cfg) {
     sanitizedCfg: sanitized,
     variables,
     redactedLocations,
+    warnings,
   };
 }
 
+const BENIGN_TOKEN_OR_SECRET_KEY_RE =
+  /^(?:max|min|total|prompt|completion|context|input|output|budget|remaining|used)?[_-]?(?:tokens?|token[_-]?(?:count|limit|budget|type|name|kind|len|length)|secret[_-]?(?:name|key[_-]?name|ref|path|file|env|var|id))$/i;
+
+const JS_CODE_VALUE_RE =
+  /^(?:process\.env\.|env\.|config\.|opts\.|options\.|args\.|input\.|req\.|ctx\.|this\.|window\.|globalThis\.|import\.meta\.)/i;
+
 /**
  * Zero-Secret Leak Gate: scans generated text globally & case-insensitively
- * for literal credentials, auth headers, secret keys, and URL credentials.
+ * for literal credentials, auth headers, secret keys, .env/YAML/shell assignments, and URL credentials.
  * Never returns the leaked secret value itself.
  */
-export function scanTextForSecrets(text, fileLabel) {
+export function scanTextForSecrets(text, fileLabel, startLineNo = 1) {
   const leaks = [];
   const lines = String(text || "").split(/\r?\n/);
 
   const authHeaderRe =
     /["']?Authorization["']?\s*:\s*["']?(Bearer|Basic|Token|ApiKey)\s+([^"'\s,`]+)/gi;
   const kvSecretRe =
-    /["']([A-Za-z0-9_-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|personal[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|x-api-key|x-auth-token|password|passwd|cookie|signing[_-]?key))["']\s*:\s*["']([^"']+)["']/gi;
+    /["']([A-Za-z0-9_-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|personal[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|x-api-key|x-auth-token|password|passwd|cookie|signing[_-]?key|[_-]token|[_-]secret|token|secret))["']\s*:\s*["']([^"']+)["']/gi;
+  const envYamlSecretRe =
+    /(?:^|\s)(?:export\s+)?([A-Z][A-Z0-9_]*(?:_API_KEY|_SECRET|_TOKEN|_PASSWORD|_PASSWD|_PRIVATE_KEY|_ACCESS_KEY)|API_KEY|AUTH_TOKEN|ACCESS_TOKEN|GITHUB_TOKEN|API_TOKEN|BOT_TOKEN|SLACK_TOKEN|NPM_TOKEN|WEBHOOK_SECRET|JWT_SECRET|APP_SECRET|CLIENT_SECRET)\s*[:=]\s*["']?([^\s"'`#;,)}{]+)["']?/g;
   const urlPassRe = /https?:\/\/[^/:\s@]+:([^@\s"'`]+)@[^\s"'`]+/gi;
   const urlQuerySecretRe =
     /[?&](api[_-]?key|token|access[_-]?token|secret|auth[_-]?token|password)=([^&#\s"'`]+)/gi;
 
   for (let idx = 0; idx < lines.length; idx += 1) {
     const line = lines[idx];
-    const lineNo = idx + 1;
+    const lineNo = startLineNo + idx;
 
     for (const pat of KNOWN_SECRET_PREFIXES) {
       pat.re.lastIndex = 0;
@@ -490,17 +545,38 @@ export function scanTextForSecrets(text, fileLabel) {
     kvSecretRe.lastIndex = 0;
     while ((m = kvSecretRe.exec(line)) !== null) {
       const key = m[1];
+      if (BENIGN_TOKEN_OR_SECRET_KEY_RE.test(key)) continue;
       const val = m[2].trim();
       const authInner = val.match(AUTH_SCHEME_RE);
       const effectiveVal = authInner ? authInner[2].trim() : val;
       if (
         !PLACEHOLDER_ONLY_RE.test(effectiveVal) &&
         !DOC_PLACEHOLDER_VALUE_RE.test(effectiveVal) &&
+        !JS_CODE_VALUE_RE.test(effectiveVal) &&
         !isLikelyNonSecretValue(effectiveVal) &&
         !/\s/.test(effectiveVal) &&
         effectiveVal.length >= 8
       ) {
         leaks.push({ file: fileLabel, line: lineNo, rule: `literal-secret-key:${key}` });
+      }
+    }
+
+    envYamlSecretRe.lastIndex = 0;
+    while ((m = envYamlSecretRe.exec(line)) !== null) {
+      const key = m[1];
+      if (BENIGN_TOKEN_OR_SECRET_KEY_RE.test(key)) continue;
+      const val = m[2].trim();
+      if (
+        !PLACEHOLDER_ONLY_RE.test(val) &&
+        !/^\$[A-Za-z_{]/.test(val) &&
+        !/^\{[A-Za-z0-9_.-]+\}$/.test(val) &&
+        !/^\{\{[A-Za-z0-9_.-]+\}\}$/.test(val) &&
+        !DOC_PLACEHOLDER_VALUE_RE.test(val) &&
+        !JS_CODE_VALUE_RE.test(val) &&
+        !isLikelyNonSecretValue(val) &&
+        val.length >= 8
+      ) {
+        leaks.push({ file: fileLabel, line: lineNo, rule: `literal-env-secret:${key}` });
       }
     }
 
@@ -521,6 +597,69 @@ export function scanTextForSecrets(text, fileLabel) {
     }
   }
 
+  return leaks;
+}
+
+function isBinaryFileHead(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const probe = Buffer.allocUnsafe(8192);
+    const bytesRead = fs.readSync(fd, probe, 0, probe.length, 0);
+    for (let i = 0; i < bytesRead; i += 1) {
+      if (probe[i] === 0) return true;
+    }
+    return false;
+  } catch {
+    return true;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore.
+      }
+    }
+  }
+}
+
+function scanLargeTextFileForSecrets(filePath, fileLabel) {
+  const leaks = [];
+  const CHUNK_SIZE = 512 * 1024;
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const buf = Buffer.allocUnsafe(CHUNK_SIZE);
+    let carry = "";
+    let lineOffset = 1;
+    let position = 0;
+    while (true) {
+      const bytesRead = fs.readSync(fd, buf, 0, CHUNK_SIZE, position);
+      if (bytesRead <= 0) break;
+      position += bytesRead;
+      const chunkStr = carry + buf.subarray(0, bytesRead).toString("utf8");
+      const lastNl = chunkStr.lastIndexOf("\n");
+      if (lastNl === -1) {
+        carry = chunkStr;
+        continue;
+      }
+      const complete = chunkStr.slice(0, lastNl);
+      carry = chunkStr.slice(lastNl + 1);
+      leaks.push(...scanTextForSecrets(complete, fileLabel, lineOffset));
+      lineOffset += complete.split("\n").length;
+    }
+    if (carry) {
+      leaks.push(...scanTextForSecrets(carry, fileLabel, lineOffset));
+    }
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore.
+      }
+    }
+  }
   return leaks;
 }
 
@@ -545,7 +684,13 @@ export function scanTreeForSecrets(rootDir) {
           continue;
         }
         const ext = path.extname(entry.name).toLowerCase();
-        if (BINARY_OR_SKIP_EXTS.has(ext) || lst.size > 2_000_000) continue;
+        if (BINARY_OR_SKIP_EXTS.has(ext)) continue;
+        if (lst.size > 2_000_000) {
+          if (isBinaryFileHead(full)) continue;
+          scannedFiles += 1;
+          leaks.push(...scanLargeTextFileForSecrets(full, rel));
+          continue;
+        }
         scannedFiles += 1;
         const text = fs.readFileSync(full, "utf8");
         leaks.push(...scanTextForSecrets(text, rel));

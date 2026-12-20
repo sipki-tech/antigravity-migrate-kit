@@ -12,6 +12,7 @@ import {
   safeCopyDirectoryMaterialized,
   sha256File,
   sha256Tree,
+  writeBufferAtomic,
   writeJsonAtomic,
   writeTextAtomic,
 } from "../fs-safe.mjs";
@@ -195,8 +196,14 @@ export function rollbackMigration(
     if (f.snapKey === "config.json" || f.snapKey === "import_manifest.json") continue;
     assertSafeWritePath(f.absFile, writePolicy);
     if (f.existed && f.snapPath && fs.existsSync(f.snapPath)) {
-      writeTextAtomic(f.absFile, fs.readFileSync(f.snapPath, "utf8"), {
-        mode: f.snapKey === "cli-settings.json" ? 0o600 : 0o644,
+      const restoreMode =
+        typeof f.preMode === "number"
+          ? f.preMode
+          : f.snapKey === "cli-settings.json"
+            ? 0o600
+            : 0o644;
+      writeBufferAtomic(f.absFile, fs.readFileSync(f.snapPath), {
+        mode: restoreMode,
         writePolicy,
       });
     } else if (!f.existed && fs.existsSync(f.absFile)) {

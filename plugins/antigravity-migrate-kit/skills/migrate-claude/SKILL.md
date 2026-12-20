@@ -15,8 +15,8 @@ description: >-
 ## Goal
 
 Convert a Claude Code environment into validated native Antigravity plugin
-bundles (`migrated-claude-kit` + optional `migrated-claude-mcp` for `variables[]`
-secrets), rehearse installation in an isolated `--sandbox` directory first
+bundles (`claude-kit` + optional `claude-mcp` for `variables[]`
+secrets, keeping `mcp_<plugin>_<server>_` tool prefixes `<= 32` chars), rehearse installation in an isolated `--sandbox` directory first
 (`0` bytes written to real `~/.gemini/`), and promote to `--live` only after
 all 3 verification gates pass and the user approves.
 
@@ -35,7 +35,7 @@ all 3 verification gates pass and the user approves.
        1. `(Recommended)` Copy as real files inside the plugin — works identically across CLI, App 2.0, and IDE *(maps to `--symlinks materialize`)*.
        2. Skip duplicates already in `~/.agents/skills/` — CLI `agy 1.5.16+` reads them directly, App 2.0 / IDE may not *(maps to `--symlinks skip-shared`)*.
      - **Only if `mcps.secretBearingGlobal.length > 0`** (MCP servers with tokens/keys):
-       1. `(Recommended)` Split secret-bearing MCPs into `migrated-claude-mcp` — skills, agents, and rules activate immediately while secrets wait for `/plugin` Keychain entry *(default)*.
+       1. `(Recommended)` Split secret-bearing MCPs into `claude-mcp` — skills, agents, and rules activate immediately while secrets wait for `/plugin` Keychain entry *(default)*.
        2. Put everything into one plugin — stays disabled until every variable is filled in `/plugin` *(maps to `--single-plugin`)*.
 3. **Stage 3–4 (Deterministic Stage into Isolated Sandbox):** pick an isolated sandbox directory (e.g., `.sandbox/claude-migration` or a temp dir) and run `stage` with the flags mapped from Step 2:
    ```bash
@@ -56,7 +56,7 @@ all 3 verification gates pass and the user approves.
    ```bash
    node "$KIT/scripts/migrate-cli.mjs" apply "$SANDBOX/staging" --live --apply-cli-settings [--apply-project-memory] --json
    ```
-   Confirm via `agy plugin list`, share the rollback timestamp, and remind the user to fill any `migrated-claude-mcp` variables in `/plugin`.
+   Confirm via `agy plugin list`, share the rollback timestamp, and remind the user to fill any `claude-mcp` variables in `/plugin`.
 
 ## Definition of Done
 
@@ -75,4 +75,4 @@ all 3 verification gates pass and the user approves.
 
 - "I'll ask all configuration questions upfront before running `audit`" -> asking about symlinks or secret MCPs the user doesn't have wastes turns and leaks CLI flag jargon; always run `audit --json` first and ask only about detected branches in plain language.
 - "Everything looked clean in `stage`, so I'll pass `--live` directly" -> `--sandbox` rehearsal takes 2 seconds and catches `agy plugin install` / `settings.json` issues with zero risk to global `~/.gemini/`.
-- "Putting an MCP server with `variables[]` (e.g. `stripe`) into the main plugin is simpler" -> in `agy 1.4.6+`, any plugin declaring `variables[]` installs disabled (`needs setup`), blocking every migrated skill and agent until secrets are entered. Keep `migrated-claude-mcp` split by default unless `--single-plugin` was explicitly requested.
+- "Putting an MCP server with `variables[]` (e.g. `stripe`) into the main plugin is simpler" -> in `agy 1.4.6+`, any plugin declaring `variables[]` installs disabled (`needs setup`), blocking every migrated skill and agent until secrets are entered. Keep `claude-mcp` split by default unless `--single-plugin` was explicitly requested.

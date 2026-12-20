@@ -9,7 +9,7 @@ import {
   NATIVE_AGENT_TOOLS,
   RESERVED_AGENT_NAMES,
 } from "../../constants.mjs";
-import { readTextUtf8, slugifyKebab } from "../../fs-safe.mjs";
+import { readTextUtf8, slugifyKebab, statFollowingSymlink } from "../../fs-safe.mjs";
 import { composeMarkdown, splitFrontmatter } from "../../parsers/frontmatter.mjs";
 import { detectSemanticPortSignals } from "../../parsers/markdown.mjs";
 import { assertPathNotHardBlocked } from "../../security/allowlist.mjs";
@@ -52,7 +52,7 @@ export function mapClaudeModelTier(rawModel, { sonnetTier = "inherit" } = {}) {
   if (!rawModel) return "inherit";
   const m = String(rawModel).trim().toLowerCase();
   if (m === "inherit" || m === "flash_lite" || m === "flash") return m;
-  if (m === "pro") return "inherit"; // Avoid pro -> Hydrogen downgrade & strictWarnings failure!
+  if (m === "pro") return "inherit"; // Avoid pro -> Helium xhigh/Hydrogen mismatch & strictWarnings failure!
   if (m.includes("haiku")) return "flash_lite";
   if (m.includes("sonnet")) return sonnetTier === "flash" ? "flash" : "inherit";
   return "inherit";
@@ -82,21 +82,30 @@ function mapPermissionMode(rawMode, toolsSet, needsSandbox) {
   return { policy, notes };
 }
 
-function walkAgentFiles(dir, relPrefix = "", out = []) {
+function walkAgentFiles(dir, relPrefix = "", out = [], visitedDirs = new Set()) {
   if (!fs.existsSync(dir)) return out;
-  const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+  const dirInfo = statFollowingSymlink(dir);
+  if (!dirInfo || !dirInfo.stat.isDirectory()) return out;
+  const dirKey = `${dirInfo.stat.dev}:${dirInfo.stat.ino}`;
+  if (visitedDirs.has(dirKey)) return out;
+  visitedDirs.add(dirKey);
+
+  const entries = fs.readdirSync(dirInfo.realPath, { withFileTypes: true }).sort((a, b) =>
     a.name.localeCompare(b.name),
   );
   for (const entry of entries) {
     if (entry.name.startsWith(".")) continue;
-    const full = path.join(dir, entry.name);
+    const full = path.join(dirInfo.realPath, entry.name);
     const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) {
-      walkAgentFiles(full, rel, out);
-    } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".md")) {
-      out.push({ full, rel });
+    const info = statFollowingSymlink(full);
+    if (!info) continue;
+    if (info.stat.isDirectory()) {
+      walkAgentFiles(info.realPath, rel, out, visitedDirs);
+    } else if (info.stat.isFile() && entry.name.toLowerCase().endsWith(".md")) {
+      out.push({ full: info.realPath, rel });
     }
   }
+  visitedDirs.delete(dirKey);
   return out;
 }
 
@@ -153,12 +162,44 @@ export function convertSingleAgent({
         continue;
       }
 
+      const scopedMatch = token.match(/^([A-Za-z][A-Za-z0-9_-]*)\((.+)\)$/);
+      if (scopedMatch) {
+        const baseName = scopedMatch[1];
+        const scopeSpec = scopedMatch[2].trim();
+        const mappedScoped = CLAUDE_TOOL_MAP[baseName];
+        if (mappedScoped) {
+          for (const t of mappedScoped.tools) addTool(t, token);
+          if (mappedScoped.needsSandbox) {
+            needsSandbox = true;
+            adaptedSearch = true;
+          }
+          if (mappedScoped.addsAgent) {
+            allowedSubagents.add(mappedScoped.addsAgent);
+            adaptedWebFetch = true;
+          }
+          findings.push(`SCOPED_TOOL_WIDENED:${baseName}`);
+          notes.push(
+            `Scoped Claude tool \`${token}\` mapped to native \`${mappedScoped.tools.join(", ")}\`; restrict usage to \`${scopeSpec}\`.`,
+          );
+          continue;
+        }
+      }
+
       if (NATIVE_AGENT_TOOLS.has(token)) {
         addTool(token, token);
         continue;
       }
 
-      const mapped = CLAUDE_TOOL_MAP[token];
+      const disallowedScoped = token.match(/^([A-Za-z][A-Za-z0-9_-]*)\((.+)\)$/);
+    if (disallowedScoped) {
+      findings.push(`DISALLOWED_SCOPED_TOOL_NOTED:${disallowedScoped[1]}`);
+      notes.push(
+        `Original agent disallowed scoped tool \`${token}\`; enforce via PreToolUse guard or avoid matching operations.`,
+      );
+      continue;
+    }
+
+    const mapped = CLAUDE_TOOL_MAP[token];
       if (mapped) {
         for (const t of mapped.tools) addTool(t, token);
         if (mapped.needsSandbox) {
@@ -204,6 +245,15 @@ export function convertSingleAgent({
       continue;
     }
 
+    const disallowedScoped = token.match(/^([A-Za-z][A-Za-z0-9_-]*)\((.+)\)$/);
+    if (disallowedScoped) {
+      findings.push(`DISALLOWED_SCOPED_TOOL_NOTED:${disallowedScoped[1]}`);
+      notes.push(
+        `Original agent disallowed scoped tool \`${token}\`; enforce via PreToolUse guard or avoid matching operations.`,
+      );
+      continue;
+    }
+
     const mapped = CLAUDE_TOOL_MAP[token];
     const targetTools = mapped ? mapped.tools : NATIVE_AGENT_TOOLS.has(token) ? [token] : [];
     for (const t of targetTools) {
@@ -237,7 +287,7 @@ export function convertSingleAgent({
   }
   if (adaptedWebFetch) {
     findings.push("WEBFETCH_ADAPTED");
-    notes.push("`WebFetch` has no built-in subagent tool in `agy 1.5.18`; delegate URL reads to the `browser` subagent via `invoke_subagent` or use a configured fetch MCP.");
+    notes.push("`WebFetch` has no built-in subagent tool in `agy 1.6.x`; delegate URL reads to the `browser` subagent via `invoke_subagent` or use a configured fetch MCP.");
   }
   if (mcpDependencies.size > 0) {
     notes.push(
@@ -297,7 +347,7 @@ export function convertSingleAgent({
   let finalBody = String(body || "").trim();
   if (notes.length > 0) {
     const constraintBlock = [
-      "## Migrated Runtime Constraints (Antigravity agy 1.5.18)",
+      "## Migrated Runtime Constraints (Antigravity agy 1.6.x)",
       "",
       ...notes.map((n) => `- ${n}`),
     ].join("\n");
@@ -394,6 +444,7 @@ export function convertClaudeAgents(
         tools: syn.allowedToolsRaw,
         disallowedTools: syn.disallowedToolsRaw,
         model: syn.modelRaw,
+        skills: [syn.fromSkill],
       },
       body: `Execute the delegated workflow from skill \`${syn.fromSkill}\` within the declared tool boundaries and return structured results via \`send_message\`.`,
       sonnetTier,

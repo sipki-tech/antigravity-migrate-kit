@@ -124,4 +124,39 @@ Body text here.
     assert.ok(sigs.includes("claude-positional-arguments"));
     assert.ok(sigs.includes("claude-tool-prose-reference"));
   });
+
+  it("handles empty frontmatter before horizontal rules, quotes '- ' YAML scalars, and splits huge H2 core sections at H3", () => {
+    const emptyFm = "---\n---\n\n# Heading\n\n---\n\nSecond section\n";
+    const parsed = splitFrontmatter(emptyFm);
+    assert.equal(parsed.hasFrontmatter, true);
+    assert.deepEqual(parsed.data, {});
+    assert.match(parsed.body, /# Heading/);
+    assert.match(parsed.body, /Second section/);
+
+    const composed = composeMarkdown({ description: "- leading dash value" }, "Body");
+    assert.match(composed, /description: "- leading dash value"/);
+
+    // Huge core section `## The run` (> maxBytes) splits cleanly at `### ` sub-headings and fits <= maxBytes
+    const bigStep = "Detailed step guidance.\n".repeat(400);
+    const md = [
+      "# Design Skill",
+      "",
+      "## The run",
+      "### 1. Plan",
+      "Keep planning short.",
+      "### 2. Heavy Build",
+      bigStep,
+      "### 3. Polish",
+      "Check final pixels.",
+      "",
+      "## Appendix",
+      bigStep,
+    ].join("\n");
+    const split = splitOversizedMarkdown(md, { maxBytes: 8_000 });
+    assert.equal(split.wasSplit, true);
+    assert.ok(split.finalBytes <= 8_000, `expected <= 8000 B, got ${split.finalBytes}`);
+    assert.match(split.body, /### 1\. Plan/);
+    assert.match(split.body, /### 3\. Polish/);
+    assert.ok(split.references.some((r) => /2-heavy-build/i.test(r.fileName)));
+  });
 });

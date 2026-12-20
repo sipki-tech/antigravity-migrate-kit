@@ -78,4 +78,26 @@ Analyze the site using WebFetch and Grep.
     assert.ok(out.frontmatter.tools.includes("edit_file"));
     assert.ok(out.frontmatter.tools.includes("run_command"));
   });
+
+  it("maps scoped Claude tools (Bash(...), Read(...)) with constraint notes instead of dropping", () => {
+    const out = convertSingleAgent({
+      scope: "global",
+      sourcePath: "/fake/scoped.md",
+      rawName: "scoped",
+      data: {
+        name: "scoped",
+        description: "Scoped agent",
+        tools: "Read(src/**), Bash(git status *), WebFetch(domain:example.com)",
+        disallowedTools: "Bash(rm -rf *)",
+      },
+      body: "Inspect repo.",
+    });
+    assert.ok(out.frontmatter.tools.includes("read_file"));
+    assert.ok(out.frontmatter.tools.includes("run_command"));
+    assert.ok(out.frontmatter.tools.includes("invoke_subagent"));
+    assert.ok(out.findings.includes("SCOPED_TOOL_WIDENED:Bash"));
+    assert.ok(out.findings.includes("DISALLOWED_SCOPED_TOOL_NOTED:Bash"));
+    assert.match(out.content, /Bash\(git status \*\)/);
+    assert.match(out.content, /Bash\(rm -rf \*\)/);
+  });
 });

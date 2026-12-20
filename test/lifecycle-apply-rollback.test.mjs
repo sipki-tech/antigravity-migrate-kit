@@ -100,13 +100,19 @@ describe("lifecycle e2e: isolated sandbox stage -> verify -> apply -> rollback &
     assert.equal(stageRes.status, 0, stageRes.stderr);
     const stagingDir = path.join(sb.sandboxOut, "staging");
 
-    // 3. Verify all 3 gates
+    // 3. Verify all 3 gates (read-only verify must NOT create <sandbox>/home!)
+    const sandboxHome = path.join(sb.sandboxOut, "home");
     const verifyRes = runCliSubprocess(["verify", stagingDir, "--sandbox", sb.sandboxOut, "--json"]);
     assert.equal(verifyRes.status, 0, verifyRes.stdout + verifyRes.stderr);
+    assert.equal(fs.existsSync(sandboxHome), false, "read-only verify must not create <sandbox>/home");
     const verifyObj = JSON.parse(verifyRes.stdout);
     assert.equal(verifyObj.ok, true);
     assert.equal(verifyObj.pluginsChecked, 2);
     assert.equal(verifyObj.gates.gate3SecretLeakGate.leaks.length, 0);
+    if (process.platform !== "win32") {
+      const mcpMode = fs.statSync(path.join(stagingDir, "claude-mcp/mcp_config.json")).mode & 0o777;
+      assert.equal(mcpMode, 0o600, "emitted mcp_config.json must have 0600 permissions");
+    }
 
     // 4. Apply inside isolated sandbox (HOME=<sandbox>/home — 0 bytes in real ~/.gemini!)
     const applyRes = runCliSubprocess([
@@ -123,7 +129,6 @@ describe("lifecycle e2e: isolated sandbox stage -> verify -> apply -> rollback &
     assert.equal(applyObj.mode, "sandbox");
     assert.equal(applyObj.installedPlugins.length, 2);
 
-    const sandboxHome = path.join(sb.sandboxOut, "home");
     const mergedSettingsPath = path.join(sandboxHome, ".gemini/antigravity-cli/settings.json");
     assert.ok(fs.existsSync(mergedSettingsPath));
     const mergedSettings = JSON.parse(fs.readFileSync(mergedSettingsPath, "utf8"));
@@ -136,8 +141,8 @@ describe("lifecycle e2e: isolated sandbox stage -> verify -> apply -> rollback &
       assert.equal(listProbe.status, 0, listProbe.stderr);
       const listArr = JSON.parse(listProbe.stdout);
       const names = listArr.map((p) => p.name);
-      assert.ok(names.includes("migrated-claude-kit"), `Expected migrated-claude-kit in ${names}`);
-      assert.ok(names.includes("migrated-claude-mcp"), `Expected migrated-claude-mcp in ${names}`);
+      assert.ok(names.includes("claude-kit"), `Expected claude-kit in ${names}`);
+      assert.ok(names.includes("claude-mcp"), `Expected claude-mcp in ${names}`);
     }
 
     // 5. Rollback dry-run -> rollback -> idempotent second rollback
@@ -148,7 +153,7 @@ describe("lifecycle e2e: isolated sandbox stage -> verify -> apply -> rollback &
     const rb1 = runCliSubprocess(["rollback", "latest", "--sandbox", sb.sandboxOut, "--json"]);
     assert.equal(rb1.status, 0, rb1.stderr);
     assert.equal(JSON.parse(rb1.stdout).ok, true);
-    assert.equal(fs.existsSync(path.join(sandboxHome, ".gemini/config/plugins/migrated-claude-kit")), false);
+    assert.equal(fs.existsSync(path.join(sandboxHome, ".gemini/config/plugins/claude-kit")), false);
 
     const rb2 = runCliSubprocess(["rollback", "latest", "--sandbox", sb.sandboxOut, "--json"]);
     assert.equal(rb2.status, 0, rb2.stderr);

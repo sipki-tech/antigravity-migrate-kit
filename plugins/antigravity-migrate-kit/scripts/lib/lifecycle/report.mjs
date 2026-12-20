@@ -65,6 +65,7 @@ export function buildAuditSummaryObject(ir) {
     mcps: {
       secretFreeGlobal: Object.keys(ir.mcps.secretFreeGlobal),
       secretBearingGlobal: Object.keys(ir.mcps.secretBearingGlobal),
+      renamedServers: ir.mcps.renamedServers || [],
       skippedDuplicates: ir.mcps.skippedDuplicates,
       projectScopedCount: ir.mcps.projectMcps.length,
       projectScoped: ir.mcps.projectMcps.map((p) => ({

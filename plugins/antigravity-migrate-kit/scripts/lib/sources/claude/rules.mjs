@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { LIMITS } from "../../constants.mjs";
-import { estimateTokens, readTextUtf8, slugifyKebab } from "../../fs-safe.mjs";
+import { estimateTokens, readTextUtf8, slugifyKebab, statFollowingSymlink } from "../../fs-safe.mjs";
 import { composeMarkdown, splitFrontmatter } from "../../parsers/frontmatter.mjs";
 import { rewriteAtIncludes, stripHtmlCommentsOutsideFences } from "../../parsers/markdown.mjs";
 import { assertPathNotHardBlocked } from "../../security/allowlist.mjs";
@@ -60,32 +60,49 @@ export function normalizeClaudePathsToAntigravityGlobs(pathsField) {
   };
 }
 
-function walkMarkdownFiles(dir, relPrefix = "", out = []) {
+function walkMarkdownFiles(dir, relPrefix = "", out = [], visitedDirs = new Set()) {
   if (!fs.existsSync(dir)) return out;
-  const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+  const dirInfo = statFollowingSymlink(dir);
+  if (!dirInfo || !dirInfo.stat.isDirectory()) return out;
+  const dirKey = `${dirInfo.stat.dev}:${dirInfo.stat.ino}`;
+  if (visitedDirs.has(dirKey)) return out;
+  visitedDirs.add(dirKey);
+
+  const entries = fs.readdirSync(dirInfo.realPath, { withFileTypes: true }).sort((a, b) =>
     a.name.localeCompare(b.name),
   );
   for (const entry of entries) {
     if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
-    const full = path.join(dir, entry.name);
+    const full = path.join(dirInfo.realPath, entry.name);
     const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) {
-      walkMarkdownFiles(full, rel, out);
-    } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".md")) {
-      out.push({ full, rel });
+    const info = statFollowingSymlink(full);
+    if (!info) continue;
+    if (info.stat.isDirectory()) {
+      walkMarkdownFiles(info.realPath, rel, out, visitedDirs);
+    } else if (info.stat.isFile() && entry.name.toLowerCase().endsWith(".md")) {
+      out.push({ full: info.realPath, rel });
     }
   }
+  visitedDirs.delete(dirKey);
   return out;
 }
 
 function findSubdirClaudeMds(projectDir, maxDepth = 4) {
   const found = [];
+  const visitedDirs = new Set();
   const walk = (dir, relBase, depth) => {
     if (depth > maxDepth) return;
+    const dirInfo = statFollowingSymlink(dir);
+    if (!dirInfo || !dirInfo.stat.isDirectory()) return;
+    const dirKey = `${dirInfo.stat.dev}:${dirInfo.stat.ino}`;
+    if (visitedDirs.has(dirKey)) return;
+    visitedDirs.add(dirKey);
+
     let entries;
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      entries = fs.readdirSync(dirInfo.realPath, { withFileTypes: true });
     } catch {
+      visitedDirs.delete(dirKey);
       return;
     }
     for (const entry of entries) {
@@ -97,24 +114,27 @@ function findSubdirClaudeMds(projectDir, maxDepth = 4) {
       ) {
         continue;
       }
-      const full = path.join(dir, entry.name);
+      const full = path.join(dirInfo.realPath, entry.name);
       const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) {
-        const subClaude = path.join(full, "CLAUDE.md");
-        if (fs.existsSync(subClaude) && fs.statSync(subClaude).isFile()) {
-          found.push({ full: subClaude, subdirRel: rel });
+      const info = statFollowingSymlink(full);
+      if (info && info.stat.isDirectory()) {
+        const subClaude = path.join(info.realPath, "CLAUDE.md");
+        const subInfo = statFollowingSymlink(subClaude);
+        if (subInfo && subInfo.stat.isFile()) {
+          found.push({ full: subInfo.realPath, subdirRel: rel });
         }
-        walk(full, rel, depth + 1);
+        walk(info.realPath, rel, depth + 1);
       }
     }
+    visitedDirs.delete(dirKey);
   };
   walk(projectDir, "", 1);
   return found;
 }
 
-function processRuleBody(rawBody, { baseDir, homeDir }) {
+function processRuleBody(rawBody, { baseDir, homeDir, workspaceScoped = false, workspaceRoot = null }) {
   const noHtmlComments = stripHtmlCommentsOutsideFences(rawBody);
-  return rewriteAtIncludes(noHtmlComments, { baseDir, homeDir });
+  return rewriteAtIncludes(noHtmlComments, { baseDir, homeDir, workspaceScoped, workspaceRoot });
 }
 
 export function convertClaudeRules(discovery, opts = {}) {
@@ -153,13 +173,26 @@ export function convertClaudeRules(discovery, opts = {}) {
     baseDir,
     gitExclude = false,
   }) => {
-    const processed = processRuleBody(rawBody, { baseDir, homeDir: discovery.sourceHome });
+    const processed = processRuleBody(rawBody, {
+      baseDir,
+      homeDir: discovery.sourceHome,
+      workspaceScoped: scope === "project",
+      workspaceRoot: scope === "project" ? discovery.projectDir : null,
+    });
     if (processed.blockedIncludes.length > 0) {
       warnings.push({
         code: "RULE_BLOCKED_CREDENTIAL_INCLUDE",
         sourcePath,
         blockedIncludes: processed.blockedIncludes,
         message: `Removed ${processed.blockedIncludes.length} blocked credential @include reference(s).`,
+      });
+    }
+    if (processed.outsideWorkspaceIncludes?.length > 0) {
+      warnings.push({
+        code: "RULE_INCLUDE_OUTSIDE_WORKSPACE",
+        sourcePath,
+        outsideWorkspaceIncludes: processed.outsideWorkspaceIncludes,
+        message: `Kept ${processed.outsideWorkspaceIncludes.length} external @include reference(s) as plain text (Antigravity 1.5.32+ blocks workspace @[...] includes outside repo root).`,
       });
     }
 
@@ -303,26 +336,56 @@ export function convertClaudeRules(discovery, opts = {}) {
     }
   }
 
-  // 2. Project workspace rules
+  // 2. Project workspace rules (load BOTH root CLAUDE.md and .claude/CLAUDE.md when both exist!)
   if (discovery.projectDir && fs.existsSync(discovery.projectDir)) {
-    const rootClaudeMd = fs.existsSync(path.join(discovery.projectDir, "CLAUDE.md"))
-      ? path.join(discovery.projectDir, "CLAUDE.md")
-      : fs.existsSync(path.join(discovery.projectDir, ".claude/CLAUDE.md"))
-        ? path.join(discovery.projectDir, ".claude/CLAUDE.md")
-        : null;
+    const topClaudeMd = path.join(discovery.projectDir, "CLAUDE.md");
+    const dotClaudeMd = path.join(discovery.projectDir, ".claude/CLAUDE.md");
+    const hasTop = Boolean(statFollowingSymlink(topClaudeMd)?.stat.isFile());
+    const hasDot = Boolean(statFollowingSymlink(dotClaudeMd)?.stat.isFile());
 
-    if (rootClaudeMd) {
-      assertPathNotHardBlocked(rootClaudeMd);
-      const parsed = splitFrontmatter(readTextUtf8(rootClaudeMd));
+    if (hasTop) {
+      assertPathNotHardBlocked(topClaudeMd);
+      const parsed = splitFrontmatter(readTextUtf8(topClaudeMd));
       trackAndBuildRule({
         scope: "project",
-        sourcePath: rootClaudeMd,
+        sourcePath: topClaudeMd,
         targetRelPath: "AGENTS.md",
         isPlainAgentsMd: true,
         frontmatter: null,
         rawBody: parsed.body,
-        baseDir: path.dirname(rootClaudeMd),
+        baseDir: discovery.projectDir,
       });
+    }
+
+    if (hasDot) {
+      assertPathNotHardBlocked(dotClaudeMd);
+      const parsed = splitFrontmatter(readTextUtf8(dotClaudeMd));
+      if (!hasTop) {
+        trackAndBuildRule({
+          scope: "project",
+          sourcePath: dotClaudeMd,
+          targetRelPath: "AGENTS.md",
+          isPlainAgentsMd: true,
+          frontmatter: null,
+          rawBody: parsed.body,
+          baseDir: path.dirname(dotClaudeMd),
+        });
+      } else {
+        const targetRelPath = allocateUniqueRulePath(
+          ".agents/rules",
+          "claude-dot-claude",
+          usedProjectRelPaths,
+        );
+        trackAndBuildRule({
+          scope: "project",
+          sourcePath: dotClaudeMd,
+          targetRelPath,
+          isPlainAgentsMd: false,
+          frontmatter: { trigger: "always_on" },
+          rawBody: parsed.body,
+          baseDir: path.dirname(dotClaudeMd),
+        });
+      }
     }
 
     const localClaudeMd = path.join(discovery.projectDir, "CLAUDE.local.md");

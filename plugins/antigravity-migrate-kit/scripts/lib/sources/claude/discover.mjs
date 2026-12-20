@@ -11,6 +11,7 @@ import {
   filterClaudeJsonSafe,
   filterSettingsSafe,
 } from "../../security/allowlist.mjs";
+import { extractMcpSignature } from "./mcp.mjs";
 
 function readJsonFileSafe(filePath) {
   if (!filePath || !fs.existsSync(filePath)) return null;
@@ -31,26 +32,13 @@ function inspectExistingAntigravityMcps(geminiDir) {
     const parsed = parseJsonc(readTextUtf8(mcpPath), mcpPath);
     const servers = parsed?.mcpServers && typeof parsed.mcpServers === "object" ? parsed.mcpServers : {};
     return Object.entries(servers).map(([name, cfg]) => {
-      let urlHostPath = null;
-      const rawUrl = cfg?.url || cfg?.serverUrl;
-      if (typeof rawUrl === "string") {
-        try {
-          const u = new URL(rawUrl);
-          urlHostPath = `${u.hostname}${u.pathname}`.toLowerCase().replace(/\/+$/, "");
-        } catch {
-          urlHostPath = null;
-        }
-      }
-      const envKeys = cfg?.env && typeof cfg.env === "object" ? Object.keys(cfg.env) : [];
-      const argsPkg = Array.isArray(cfg?.args)
-        ? cfg.args.find((a) => typeof a === "string" && !a.startsWith("-") && a.length > 2) || null
-        : null;
+      const sig = extractMcpSignature(cfg);
       return {
         name,
         command: typeof cfg?.command === "string" ? path.basename(cfg.command) : null,
-        argsPkg,
-        urlHostPath,
-        envKeys,
+        argsPkg: sig.argsPkg,
+        urlHostPath: sig.urlHostPath,
+        envKeys: sig.envKeys,
       };
     });
   } catch {

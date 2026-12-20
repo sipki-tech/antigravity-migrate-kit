@@ -24,7 +24,34 @@ const DEFAULT_EXCLUDE_NAMES = new Set([
   ".trash",
   "installed_version.json",
   ".in_use",
+  "ms-playwright",
+  "playwright-browsers",
+  ".gitignore",
+  ".links",
 ]);
+
+const EXCLUDED_BUNDLE_SUFFIX_RE = /\.(?:app|framework|xcframework|dsym)$/i;
+const ALLOWED_PLUGIN_DOT_NAMES = new Set([".antigravity-plugin", ".gemini-plugin"]);
+
+export function isExcludedArtifactName(name) {
+  const base = String(name || "");
+  if (DEFAULT_EXCLUDE_NAMES.has(base)) return true;
+  if (EXCLUDED_BUNDLE_SUFFIX_RE.test(base)) return true;
+  if (/^\.env(?:\.(?!example$|sample$|template$).+)?$/i.test(base)) return true;
+  return false;
+}
+
+export function statFollowingSymlink(targetPath) {
+  try {
+    const lst = fs.lstatSync(targetPath);
+    const isSymlink = lst.isSymbolicLink();
+    const stat = isSymlink ? fs.statSync(targetPath) : lst;
+    const realPath = isSymlink ? fs.realpathSync(targetPath) : targetPath;
+    return { stat, isSymlink, realPath };
+  } catch {
+    return null;
+  }
+}
 
 const TEXT_BOM_STRIP_EXTS = new Set([
   ".md",
@@ -245,6 +272,8 @@ export function safeCopyDirectoryMaterialized(
     excludeNames = DEFAULT_EXCLUDE_NAMES,
     writePolicy = {},
     skipRelativePaths = new Set(),
+    skipDotEntries = false,
+    allowedDotNames = ALLOWED_PLUGIN_DOT_NAMES,
   } = {},
 ) {
   const stats = {
@@ -255,6 +284,7 @@ export function safeCopyDirectoryMaterialized(
     skippedHardBlocked: [],
   };
   const visitedDirs = new Set();
+  const materializedInternalDirInodes = new Set();
 
   let realRoot;
   try {
@@ -293,15 +323,22 @@ export function safeCopyDirectoryMaterialized(
       return;
     }
     visitedDirs.add(inodeKey);
+    if (isPathInside(realCur, realRoot)) {
+      materializedInternalDirInodes.add(inodeKey);
+    }
 
     try {
       const entries = fs.readdirSync(realCur, { withFileTypes: true });
       for (const entry of entries) {
-        if (excludeNames.has(entry.name)) {
-          stats.skippedExcluded.push(relPrefix ? `${relPrefix}/${entry.name}` : entry.name);
+        const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        if (
+          excludeNames.has(entry.name) ||
+          isExcludedArtifactName(entry.name) ||
+          (skipDotEntries && entry.name.startsWith(".") && !allowedDotNames.has(entry.name))
+        ) {
+          stats.skippedExcluded.push(rel);
           continue;
         }
-        const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
         if (skipRelativePaths.has(rel)) continue;
 
         const childSrc = path.join(realCur, entry.name);
@@ -328,6 +365,15 @@ export function safeCopyDirectoryMaterialized(
         }
 
         if (childStat.isDirectory()) {
+          const childInodeKey = `${childStat.dev}:${childStat.ino}`;
+          if (
+            entry.isSymbolicLink() &&
+            isPathInside(realChild, realRoot) &&
+            materializedInternalDirInodes.has(childInodeKey)
+          ) {
+            stats.skippedCycles.push(rel);
+            continue;
+          }
           ensureDirSafe(childDst, writePolicy);
           walk(realChild, childDst, rel);
         } else if (childStat.isFile()) {
@@ -336,9 +382,12 @@ export function safeCopyDirectoryMaterialized(
           if (TEXT_BOM_STRIP_EXTS.has(ext) && hasUtf8Bom(buf)) {
             buf = buf.subarray(3);
           }
-          const isExec = (childStat.mode & 0o111) !== 0;
+          const srcMode = childStat.mode & 0o777;
+          const isOwnerOnly = (srcMode & 0o077) === 0 && srcMode > 0;
+          const isExec = (srcMode & 0o111) !== 0;
+          const mode = isOwnerOnly ? srcMode : isExec ? 0o755 : 0o644;
           writeBufferAtomic(childDst, buf, {
-            mode: isExec ? 0o755 : 0o644,
+            mode,
             writePolicy,
           });
           stats.copiedFiles += 1;

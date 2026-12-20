@@ -30,5 +30,5 @@ jobs:
         run: node plugins/antigravity-migrate-kit/scripts/migrate-cli.mjs verify plugins/antigravity-migrate-kit --single-plugin-dir --json
       - name: Offline strict lint & ship pre-flight via antigravity-meta-plugin-kit
         run: |
-          git clone --depth 1 https://github.com/sipki-tech/antigravity-meta-plugin-kit /tmp/meta-kit
+          git clone --depth 1 --branch v0.8.0 https://github.com/sipki-tech/antigravity-meta-plugin-kit /tmp/meta-kit
           node /tmp/meta-kit/plugins/antigravity-meta-plugin-kit/scripts/meta-kit.mjs ship --strict --skip-agy .

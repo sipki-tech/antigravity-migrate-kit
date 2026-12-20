@@ -27,17 +27,44 @@ function makeTimestampId() {
   return new Date().toISOString().replace(/[:.]/g, "-");
 }
 
+function resolveGitCommonDir(repoDir) {
+  const dotGit = path.join(repoDir, ".git");
+  if (!fs.existsSync(dotGit)) return null;
+  const st = fs.statSync(dotGit);
+  if (st.isDirectory()) return dotGit;
+  if (st.isFile()) {
+    const raw = readTextUtf8(dotGit).trim();
+    const m = raw.match(/^gitdir:\s*(.+)$/im);
+    if (!m) return null;
+    const gitDir = path.resolve(repoDir, m[1].trim());
+    const commonDirFile = path.join(gitDir, "commondir");
+    if (fs.existsSync(commonDirFile)) {
+      const relCommon = readTextUtf8(commonDirFile).trim();
+      if (relCommon) return path.resolve(gitDir, relCommon);
+    }
+    return gitDir;
+  }
+  return null;
+}
+
 function appendGitExcludeEntries(repoDir, relPaths, writePolicy) {
   if (!relPaths || relPaths.length === 0) return null;
-  const gitDir = path.join(repoDir, ".git");
-  if (!fs.existsSync(gitDir) || !fs.statSync(gitDir).isDirectory()) return null;
-  const excludePath = path.join(gitDir, "info/exclude");
+  const gitCommonDir = resolveGitCommonDir(repoDir);
+  if (!gitCommonDir || !fs.existsSync(gitCommonDir)) return null;
+  const excludePath = path.join(gitCommonDir, "info/exclude");
+  const excludePolicy =
+    Array.isArray(writePolicy?.allowedWriteRoots)
+      ? {
+          ...writePolicy,
+          allowedWriteRoots: [...writePolicy.allowedWriteRoots, gitCommonDir],
+        }
+      : writePolicy;
   const existing = fs.existsSync(excludePath) ? readTextUtf8(excludePath) : "";
   const block = [EXCLUDE_MARKER_START, ...relPaths, EXCLUDE_MARKER_END].join("\n");
   const next = existing.includes(EXCLUDE_MARKER_START)
     ? existing.replace(new RegExp(`${EXCLUDE_MARKER_START}[\\s\\S]*?${EXCLUDE_MARKER_END}`), block)
     : `${existing.trimEnd()}\n\n${block}\n`;
-  writeTextAtomic(excludePath, next, { writePolicy });
+  writeTextAtomic(excludePath, next, { writePolicy: excludePolicy });
   return { excludePath, addedLines: relPaths };
 }
 
@@ -76,17 +103,41 @@ export function applyStagedMigration(
     ? JSON.parse(readTextUtf8(dualHarnessManifestPath))
     : null;
 
-  const verification = runThreeGateVerification(absStaging, {
-    dualHarness: dualHarness || (hasDualHarnessManifest && !hasPluginManifest),
-    targetHome: ctx.targetHome,
-    strictWarnings: true,
-  });
-  if (!verification.ok) {
-    return {
-      ok: false,
-      blockedByVerification: true,
-      verification,
-    };
+  // Scope --dual-harness cleanly when both manifests exist (--mode both):
+  // - --dual-harness explicitly scopes apply to the dual-harness overlay only.
+  // - Without --dual-harness, verify & apply whichever manifests are present.
+  const applyPlugins = Boolean(stagingManifest) && !dualHarness;
+  const applyDualHarness = Boolean(dhManifest) && (dualHarness || !hasPluginManifest || hasDualHarnessManifest);
+
+  let verification = null;
+  if (applyPlugins) {
+    verification = runThreeGateVerification(absStaging, {
+      dualHarness: false,
+      targetHome: ctx.targetHome,
+      strictWarnings: true,
+    });
+    if (!verification.ok) {
+      return {
+        ok: false,
+        blockedByVerification: true,
+        verification,
+      };
+    }
+  }
+  if (applyDualHarness) {
+    const dhVerification = runThreeGateVerification(absStaging, {
+      dualHarness: true,
+      targetHome: ctx.targetHome,
+      strictWarnings: true,
+    });
+    if (!dhVerification.ok) {
+      return {
+        ok: false,
+        blockedByVerification: true,
+        verification: dhVerification,
+      };
+    }
+    if (!verification) verification = dhVerification;
   }
 
   const timestamp = makeTimestampId();
@@ -111,8 +162,8 @@ export function applyStagedMigration(
     gitExcludes: [],
   };
 
-  const plannedPlugins = (stagingManifest?.plugins || []).map((p) => p.name);
-  const plannedDualHarnessFiles = dhManifest?.emittedFiles || [];
+  const plannedPlugins = applyPlugins ? (stagingManifest?.plugins || []).map((p) => p.name) : [];
+  const plannedDualHarnessFiles = applyDualHarness ? dhManifest?.emittedFiles || [] : [];
 
   if (dryRun) {
     return {
@@ -140,19 +191,22 @@ export function applyStagedMigration(
     const snapPath = path.join(snapshotDir, "files", snapKey);
     const existed = fs.existsSync(absFile);
     let preSha = null;
+    let preMode = null;
     if (existed) {
+      const buf = fs.readFileSync(absFile);
       preSha = sha256File(absFile);
-      writeTextAtomic(snapPath, fs.readFileSync(absFile, "utf8"), { writePolicy });
+      preMode = fs.statSync(absFile).mode & 0o777;
+      writeBufferAtomic(snapPath, buf, { writePolicy });
     }
-    return { absFile, snapKey, snapPath: existed ? snapPath : null, existed, preSha };
+    return { absFile, snapKey, snapPath: existed ? snapPath : null, existed, preSha, preMode };
   };
 
   let cliSettingsResult = null;
   let applyError = null;
 
   try {
-    // 1. Install staged plugins (if staging-manifest.json present)
-    if (stagingManifest && Array.isArray(stagingManifest.plugins)) {
+    // 1. Install staged plugins (when applying plugin bundle)
+    if (applyPlugins && stagingManifest && Array.isArray(stagingManifest.plugins)) {
       for (const p of stagingManifest.plugins) {
         if (!KEBAB_RE.test(String(p.name || ""))) {
           throw new Error(`Invalid plugin name in staging manifest: "${p.name}"`);
@@ -212,8 +266,8 @@ export function applyStagedMigration(
       }
     }
 
-    // 2. Apply dual-harness overlay (if dual-harness-manifest.json present)
-    if (dhManifest && Array.isArray(dhManifest.emittedFiles) && dhManifest.emittedFiles.length > 0) {
+    // 2. Apply dual-harness overlay (when applying dual-harness)
+    if (applyDualHarness && dhManifest && Array.isArray(dhManifest.emittedFiles) && dhManifest.emittedFiles.length > 0) {
       const overlaySrcRoot = path.join(absStaging, "dual-harness");
       const targetRepoRoot =
         ctx.mode === "live"
@@ -239,9 +293,12 @@ export function applyStagedMigration(
         }
         const fSnap = snapshotFileIfPresent(dst, `dh-${relFile.replace(/[^a-zA-Z0-9._-]/g, "_")}`);
         const st = fs.statSync(src);
-        const isExec = (st.mode & 0o111) !== 0;
+        const srcMode = st.mode & 0o777;
+        const isOwnerOnly = (srcMode & 0o077) === 0 && srcMode > 0;
+        const isExec = (srcMode & 0o111) !== 0;
+        const dstMode = isOwnerOnly ? srcMode : isExec ? 0o755 : 0o644;
         writeBufferAtomic(dst, fs.readFileSync(src), {
-          mode: isExec ? 0o755 : 0o644,
+          mode: dstMode,
           writePolicy: dhWritePolicy,
         });
         receipt.files.push({

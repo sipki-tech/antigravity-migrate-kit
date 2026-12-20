@@ -47,26 +47,36 @@ function inspectClaudePluginDirectory(pluginId, installPath, { enabled, scope, v
     return fs.existsSync(p) ? p : null;
   };
 
+  const targetScope = scope === "project" ? "project" : "global";
+
   const skillsDir = checkSub("skills");
-  if (skillsDir) record.skillDirs.push({ dir: skillsDir, origin: `claude-plugin:${pluginId}` });
+  if (skillsDir) {
+    record.skillDirs.push({ dir: skillsDir, scope: targetScope, origin: `claude-plugin:${pluginId}` });
+  }
 
   const commandsDir = checkSub("commands") || checkSub("slash-commands");
-  if (commandsDir) record.commandDirs.push({ dir: commandsDir, origin: `claude-plugin:${pluginId}` });
+  if (commandsDir) {
+    record.commandDirs.push({ dir: commandsDir, scope: targetScope, origin: `claude-plugin:${pluginId}` });
+  }
 
   const agentsDir = checkSub("agents");
-  if (agentsDir) record.agentDirs.push({ dir: agentsDir, origin: `claude-plugin:${pluginId}` });
+  if (agentsDir) {
+    record.agentDirs.push({ dir: agentsDir, scope: targetScope, origin: `claude-plugin:${pluginId}` });
+  }
 
   const hooksFile = checkSub("hooks/hooks.json");
   if (hooksFile) {
     record.hookFiles.push({
       filePath: hooksFile,
       baseDir: installPath,
+      scope: targetScope,
       groupName: `claude-plugin-${record.name}`,
     });
   }
 
   const mcpFile = checkSub(".mcp.json");
   if (mcpFile) {
+    assertPathNotHardBlocked(mcpFile);
     try {
       const m = parseJsonc(readTextUtf8(mcpFile), mcpFile);
       const servers = m?.mcpServers || m;
@@ -160,6 +170,7 @@ export function discoverAndParseClaudePluginsV2(
     ...(discovery.globalSettings?.portable?.enabledPlugins || {}),
     ...(discovery.globalLocalSettings?.portable?.enabledPlugins || {}),
     ...(discovery.projectSettings?.portable?.enabledPlugins || {}),
+    ...(discovery.projectLocalSettings?.portable?.enabledPlugins || {}),
   };
   const entriesObj = raw?.plugins && typeof raw.plugins === "object" ? raw.plugins : raw;
 

@@ -8,7 +8,12 @@ import {
 } from "../plugins/antigravity-migrate-kit/scripts/lib/emitters/hook-templates.mjs";
 import { discoverClaudeEnvironment } from "../plugins/antigravity-migrate-kit/scripts/lib/sources/claude/discover.mjs";
 import { convertClaudeHooks } from "../plugins/antigravity-migrate-kit/scripts/lib/sources/claude/hooks.mjs";
-import { convertClaudeMcps, convertSingleMcpServer } from "../plugins/antigravity-migrate-kit/scripts/lib/sources/claude/mcp.mjs";
+import {
+  convertClaudeMcps,
+  convertSingleMcpServer,
+  extractMcpSignature,
+  normalizeAndShortenMcpName,
+} from "../plugins/antigravity-migrate-kit/scripts/lib/sources/claude/mcp.mjs";
 import { translatePermissionRule } from "../plugins/antigravity-migrate-kit/scripts/lib/sources/claude/permissions.mjs";
 import { createTestSandbox } from "./helpers/sandbox.mjs";
 
@@ -37,7 +42,7 @@ describe("hooks, MCP, and permissions converters + generated hook e2e wire tests
     const res = convertClaudeHooks(disc);
     assert.ok(res.globalHooksJson);
     const grp = res.globalHooksJson["migrated-claude-global-hooks"];
-    assert.equal(grp.PreToolUse[0].matcher, "run_command|edit_file|replace_file_content|multi_replace_file_content");
+    assert.equal(grp.PreToolUse[0].matcher, "run_command|(?:edit_file|replace_file_content|multi_replace_file_content)");
     assert.equal(grp.PreToolUse[0].hooks.length, 1);
     assert.equal(grp.PreToolUse[0].hooks[0].timeout, 30); // clamped <= 30
     assert.equal(grp.PreToolUse[0].hooks[0].command, "node ./scripts/check.mjs");
@@ -156,5 +161,81 @@ describe("hooks, MCP, and permissions converters + generated hook e2e wire tests
       assert.equal(r.status, 0);
       assert.equal(JSON.parse(r.stdout).decision, "allow");
     }
+  });
+
+  it("shortens long MCP names <=32 chars, avoids sh -c injection, improves signature dedupe, and hardens permission-guard", () => {
+    // 1. Deterministic MCP prefix shortening <= 32 chars
+    const used = new Set();
+    const s1 = normalizeAndShortenMcpName("super-long-enterprise-analytics-server.v2", "claude-kit", used);
+    assert.ok(s1.renamed);
+    assert.ok(s1.prefixLength <= 32, `prefix length ${s1.prefixLength} must be <= 32`);
+    assert.match(s1.name, /^[A-Za-z0-9_-]+$/);
+
+    // 2. Shell-safe ${PLUGIN_ROOT} wrapper for extensionless binary
+    const binRes = convertSingleMcpServer("my-bin", {
+      command: "${CLAUDE_PLUGIN_ROOT}/bin/my-srv",
+      args: ["--flag", "val"],
+    });
+    assert.equal(binRes.config.command, "sh");
+    assert.equal(binRes.config.args[1], 'bin="$1"; shift; exec "$bin" "$@"');
+    assert.equal(binRes.config.args[3], "${PLUGIN_ROOT}/bin/my-srv");
+
+    // 3. extractMcpSignature skips wrappers/flags/index.js and extracts mcp-remote URL
+    const sig1 = extractMcpSignature({
+      command: "npx",
+      args: ["-y", "mcp-remote", "https://api.example.com/v1/sse", "--header", "X-Foo: bar"],
+    });
+    assert.equal(sig1.urlHostPath, "api.example.com/v1/sse");
+    assert.equal(sig1.argsPkg, null);
+
+    const sig2 = extractMcpSignature({
+      command: "docker",
+      args: ["run", "-e", "SECRET=1", "ghcr.io/org/mcp-img", "index.js"],
+    });
+    assert.equal(sig2.argsPkg, "ghcr.io/org/mcp-img");
+
+    // 4. permission-guard: eager mcp_*, path traversal ./sub/../.env, and exact-domain scoping
+    const mcpRule = translatePermissionRule("mcp__stripe__create_charge", {
+      bucket: "deny",
+      teamShared: true,
+      mcpServerNameMap: { stripe: { renamed: "stripe", targetPlugin: "claude-mcp" } },
+    });
+    const envRule = translatePermissionRule("Read(.env)", { bucket: "deny", teamShared: true });
+    const domRule = translatePermissionRule("WebFetch(domain:evil.test)", { bucket: "deny", teamShared: true });
+
+    const dir = path.join(sb.root, "guard-v020");
+    sb.writeFile(path.join(dir, "hook-io.mjs"), buildFailOpenIoHelperSource());
+    const guardPath = sb.writeFile(
+      path.join(dir, "permission-guard.mjs"),
+      buildPermissionGuardScriptSource([mcpRule, envRule, domRule]),
+    );
+    const runGuard = (payload) =>
+      JSON.parse(
+        spawnSync(process.execPath, [guardPath], {
+          input: JSON.stringify(payload),
+          encoding: "utf8",
+          timeout: 10_000,
+        }).stdout,
+      );
+
+    // Eager mcp_<plugin>_<server>_<tool> blocked!
+    assert.equal(
+      runGuard({ toolCall: { name: "mcp_claude-mcp_stripe_create_charge", args: {} } }).decision,
+      "deny",
+    );
+    // Traversal ./sub/../.env blocked!
+    assert.equal(
+      runGuard({ cwd: "/repo", toolCall: { name: "read_file", args: { Path: "./sub/../.env" } } }).decision,
+      "deny",
+    );
+    // exact-domain blocks read_url, NOT read_file mentioning the domain!
+    assert.equal(
+      runGuard({ toolCall: { name: "read_url", args: { url: "https://evil.test/page" } } }).decision,
+      "deny",
+    );
+    assert.equal(
+      runGuard({ toolCall: { name: "read_file", args: { Path: "docs/https://evil.test" } } }).decision,
+      "allow",
+    );
   });
 });

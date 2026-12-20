@@ -4,11 +4,64 @@
 // extension-aware PLUGIN_ROOT relocation, and boolean background fix.
 
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import path from "node:path";
-import { BUILTIN_MCP_COMMANDS } from "../../constants.mjs";
+import {
+  BUILTIN_MCP_COMMANDS,
+  DEFAULT_CORE_PLUGIN_NAME,
+  DEFAULT_MCP_PLUGIN_NAME,
+  LIMITS,
+} from "../../constants.mjs";
+import { slugifyKebab } from "../../fs-safe.mjs";
 import { extractSecretsFromMcpServer } from "../../security/secrets.mjs";
 
 const GENERIC_MCP_TOKENS = new Set(["mcp", "server", "client", "plugin", "tool", "tools"]);
+const WRAPPER_ARG_TOKENS = new Set([
+  "run",
+  "exec",
+  "mcp-remote",
+  "supergateway",
+  "uvx",
+  "npx",
+  "dlx",
+  "bunx",
+  "pnpx",
+  "start",
+  "serve",
+]);
+const VALUE_TAKING_FLAGS = new Set([
+  "-e",
+  "--env",
+  "-v",
+  "--volume",
+  "-p",
+  "--port",
+  "--header",
+  "-h",
+  "-c",
+  "--cwd",
+  "--dir",
+  "--directory",
+  "--from",
+  "--with",
+  "--python",
+  "--transport",
+  "--sse",
+  "--streamablehttp",
+]);
+const GENERIC_ENTRY_BASENAMES = new Set([
+  "index.js",
+  "index.mjs",
+  "index.cjs",
+  "server.js",
+  "server.mjs",
+  "server.py",
+  "main.py",
+  "main.js",
+  "app.py",
+  "cli.js",
+  "cli.mjs",
+]);
 
 function nameTokens(name) {
   return new Set(
@@ -35,6 +88,113 @@ function normalizeUrlHostPath(rawUrl) {
   }
 }
 
+export function extractMcpSignature(cfg) {
+  let urlHostPath = normalizeUrlHostPath(cfg?.url || cfg?.httpUrl || cfg?.serverUrl);
+  const envKeys = cfg?.env && typeof cfg.env === "object" ? Object.keys(cfg.env) : [];
+  let argsPkg = null;
+
+  if (Array.isArray(cfg?.args)) {
+    let skipNext = false;
+    for (let i = 0; i < cfg.args.length; i += 1) {
+      const arg = cfg.args[i];
+      if (typeof arg !== "string") {
+        skipNext = false;
+        continue;
+      }
+      const trimmed = arg.trim();
+      if (!trimmed) {
+        skipNext = false;
+        continue;
+      }
+      if (skipNext) {
+        // Still allow capturing remote URLs passed after e.g. --sse <url>
+        if (!urlHostPath && /^https?:\/\//i.test(trimmed)) {
+          urlHostPath = normalizeUrlHostPath(trimmed);
+        }
+        skipNext = false;
+        continue;
+      }
+      if (trimmed.startsWith("-")) {
+        const lowerFlag = trimmed.split("=")[0].toLowerCase();
+        if (!trimmed.includes("=") && VALUE_TAKING_FLAGS.has(lowerFlag)) {
+          skipNext = true;
+        }
+        continue;
+      }
+      if (/^https?:\/\//i.test(trimmed)) {
+        if (!urlHostPath) urlHostPath = normalizeUrlHostPath(trimmed);
+        continue;
+      }
+      const lower = trimmed.toLowerCase();
+      if (WRAPPER_ARG_TOKENS.has(lower)) continue;
+      if (trimmed.length <= 2) continue;
+      const base = path.basename(trimmed).toLowerCase();
+      if (GENERIC_ENTRY_BASENAMES.has(base)) continue;
+      if (!argsPkg) argsPkg = trimmed;
+    }
+  }
+
+  return { urlHostPath, argsPkg, envKeys };
+}
+
+export function normalizeAndShortenMcpName(origName, targetPluginName, usedNames = new Set()) {
+  const sanitizedBase =
+    String(origName || "")
+      .replace(/[^A-Za-z0-9_-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .replace(/-{2,}/g, "-") || "srv";
+
+  const maxServerLen = LIMITS.MCP_PREFIX_WARN_LEN - 6 - String(targetPluginName || "").length;
+  if (maxServerLen < 1) {
+    let fallback = sanitizedBase;
+    let n = 2;
+    while (usedNames.has(fallback)) {
+      fallback = `${sanitizedBase}_${n}`;
+      n += 1;
+    }
+    usedNames.add(fallback);
+    return {
+      name: fallback,
+      renamed: fallback !== origName,
+      tooLongPluginName: true,
+      prefixLength: 6 + String(targetPluginName || "").length + fallback.length,
+    };
+  }
+
+  if (sanitizedBase.length <= maxServerLen && !usedNames.has(sanitizedBase)) {
+    usedNames.add(sanitizedBase);
+    return {
+      name: sanitizedBase,
+      renamed: sanitizedBase !== origName,
+      tooLongPluginName: false,
+      prefixLength: 6 + String(targetPluginName || "").length + sanitizedBase.length,
+    };
+  }
+
+  let attempt = 0;
+  while (true) {
+    const hashInput = attempt === 0 ? String(origName) : `${origName}#${attempt}`;
+    const hash = crypto.createHash("sha256").update(hashInput).digest("hex");
+    let candidate;
+    if (maxServerLen >= 6) {
+      const head = sanitizedBase.slice(0, maxServerLen - 5).replace(/[-_]+$/, "");
+      candidate = head ? `${head}-${hash.slice(0, 4)}` : `s-${hash.slice(0, 4)}`;
+    } else {
+      candidate = hash.slice(0, maxServerLen);
+    }
+    if (!usedNames.has(candidate)) {
+      usedNames.add(candidate);
+      return {
+        name: candidate,
+        renamed: candidate !== origName,
+        tooLongPluginName: false,
+        prefixLength: 6 + String(targetPluginName || "").length + candidate.length,
+      };
+    }
+    attempt += 1;
+  }
+}
+
 export function findExistingMcpMatch(name, cfg, existingMcps = [], dedupeMode = "auto") {
   if (dedupeMode === "off" || !existingMcps.length) return null;
 
@@ -47,11 +207,10 @@ export function findExistingMcpMatch(name, cfg, existingMcps = [], dedupeMode = 
   if (dedupeMode === "name-only") return null;
 
   const candTokens = nameTokens(name);
-  const candUrl = normalizeUrlHostPath(cfg?.url || cfg?.httpUrl || cfg?.serverUrl);
-  const candPkg = Array.isArray(cfg?.args)
-    ? cfg.args.find((a) => typeof a === "string" && !a.startsWith("-") && a.length > 2) || null
-    : null;
-  const candEnvKeys = new Set(cfg?.env && typeof cfg.env === "object" ? Object.keys(cfg.env) : []);
+  const sig = extractMcpSignature(cfg);
+  const candUrl = sig.urlHostPath;
+  const candPkg = sig.argsPkg;
+  const candEnvKeys = new Set(sig.envKeys);
 
   for (const ex of existingMcps) {
     if (candUrl && ex.urlHostPath && candUrl === ex.urlHostPath) {
@@ -142,7 +301,13 @@ export function convertSingleMcpServer(
       cfg.args = [normalizedScript, ...(Array.isArray(cfg.args) ? cfg.args : [])];
     } else {
       cfg.command = "sh";
-      cfg.args = ["-c", `"${normalizedScript}" "$@"`, "--", ...(Array.isArray(cfg.args) ? cfg.args : [])];
+      cfg.args = [
+        "-c",
+        'bin="$1"; shift; exec "$bin" "$@"',
+        "--",
+        normalizedScript,
+        ...(Array.isArray(cfg.args) ? cfg.args : []),
+      ];
     }
     warnings.push({
       code: "MCP_PLUGIN_ROOT_MOVED_FROM_COMMAND",
@@ -181,8 +346,14 @@ export function convertSingleMcpServer(
     }
   }
 
-  // CRITICAL: Redact ALL literal secrets (url, headers, env, oauth, args) BEFORE /sse wrapping!
-  const { sanitizedCfg, variables, redactedLocations } = extractSecretsFromMcpServer(name, cfg);
+  // CRITICAL: Redact ALL literal secrets (command, url, headers, env, oauth, args) BEFORE /sse wrapping!
+  const {
+    sanitizedCfg,
+    variables,
+    redactedLocations,
+    warnings: secretWarnings = [],
+  } = extractSecretsFromMcpServer(name, cfg);
+  warnings.push(...secretWarnings);
 
   // Now wrap legacy HTTP+SSE (/sse) with sanitized URL and convert sanitized headers into --header args!
   if (
@@ -202,10 +373,33 @@ export function convertSingleMcpServer(
       }
       delete sanitizedCfg.headers;
     }
+    if (sanitizedCfg.oauth !== undefined) {
+      delete sanitizedCfg.oauth;
+      warnings.push({
+        code: "MCP_SSE_OAUTH_DROPPED",
+        server: name,
+        message: `Removed "oauth" block from legacy /sse server "${name}" after wrapping with stdio mcp-remote (stdio servers do not accept oauth).`,
+      });
+      // Drop unused OAuth-only variables that were redacted from the now-removed oauth block.
+      const remainingSerialized = JSON.stringify({
+        url: sseUrl,
+        args: remoteArgs,
+        env: sanitizedCfg.env,
+        command: "npx",
+      });
+      if (Array.isArray(sanitizedCfg.variables)) {
+        sanitizedCfg.variables = sanitizedCfg.variables.filter((v) =>
+          remainingSerialized.includes(`\${${v.name}}`),
+        );
+        if (sanitizedCfg.variables.length === 0) delete sanitizedCfg.variables;
+      }
+    }
     delete sanitizedCfg.url;
     sanitizedCfg.command = "npx";
     sanitizedCfg.args = remoteArgs;
   }
+
+  const finalVariables = Array.isArray(sanitizedCfg.variables) ? sanitizedCfg.variables : [];
 
   // Handle non-node/npx Stdio binaries.
   if (typeof sanitizedCfg.command === "string") {
@@ -229,8 +423,8 @@ export function convertSingleMcpServer(
     name,
     sourceLabel,
     config: sanitizedCfg,
-    variables,
-    hasVariables: variables.length > 0,
+    variables: finalVariables,
+    hasVariables: finalVariables.length > 0,
     redactedLocations,
     warnings,
   };
@@ -242,10 +436,15 @@ export function convertClaudeMcps(
     dedupeMode = "auto",
     includeHomeProjectMcps = true,
     enableLocalBins = false,
-    mcpPluginName = "migrated-claude-mcp",
+    pluginName = DEFAULT_CORE_PLUGIN_NAME,
+    mcpPluginName = DEFAULT_MCP_PLUGIN_NAME,
+    splitSecretMcps = true,
     extraMcps = [],
   } = {},
 ) {
+  const safeCoreName = slugifyKebab(pluginName, DEFAULT_CORE_PLUGIN_NAME);
+  const safeMcpName = slugifyKebab(mcpPluginName, DEFAULT_MCP_PLUGIN_NAME);
+
   const secretFreeGlobal = {};
   const secretBearingGlobal = {};
   const projectMcps = [];
@@ -253,12 +452,43 @@ export function convertClaudeMcps(
   const unsupported = [];
   const warnings = [];
   const variableChecklist = [];
+  const renamedServers = [];
+  const serverNameMap = {};
 
   const existingMcps = discovery.antigravityTarget?.existingMcps || [];
-  const seenGlobalNames = new Set();
+  const seenGlobalOriginalNames = new Set();
+  const usedNamesByPlugin = new Map();
+  const warnedLongPluginNames = new Set();
+
+  const allocatePluginServerName = (origName, targetPlugin) => {
+    if (!usedNamesByPlugin.has(targetPlugin)) {
+      usedNamesByPlugin.set(targetPlugin, new Set());
+    }
+    const used = usedNamesByPlugin.get(targetPlugin);
+    const shortRes = normalizeAndShortenMcpName(origName, targetPlugin, used);
+    if (shortRes.tooLongPluginName && !warnedLongPluginNames.has(targetPlugin)) {
+      warnedLongPluginNames.add(targetPlugin);
+      warnings.push({
+        code: "MCP_PLUGIN_NAME_TOO_LONG_FOR_32_LIMIT",
+        server: origName,
+        targetPlugin,
+        message: `Plugin name "${targetPlugin}" (${targetPlugin.length} chars) leaves < 1 char under Antigravity's 32-char MCP prefix budget (mcp_<plugin>_<server>_). Use a shorter --plugin-name / --mcp-plugin-name (<= 20 chars).`,
+      });
+    }
+    if (shortRes.renamed) {
+      renamedServers.push({
+        original: origName,
+        renamed: shortRes.name,
+        targetPlugin,
+        prefixLength: shortRes.prefixLength,
+      });
+    }
+    serverNameMap[origName] = { renamed: shortRes.name, targetPlugin };
+    return shortRes.name;
+  };
 
   const processGlobalServer = (name, rawCfg, sourceLabel) => {
-    if (seenGlobalNames.has(name)) return;
+    if (seenGlobalOriginalNames.has(name)) return;
     const dup = findExistingMcpMatch(name, rawCfg, existingMcps, dedupeMode);
     if (dup) {
       skippedDuplicates.push({
@@ -277,13 +507,17 @@ export function convertClaudeMcps(
       return;
     }
 
-    seenGlobalNames.add(name);
+    seenGlobalOriginalNames.add(name);
+    const targetPlugin = res.hasVariables && splitSecretMcps ? safeMcpName : safeCoreName;
+    const finalName = allocatePluginServerName(name, targetPlugin);
+
     if (res.hasVariables) {
-      secretBearingGlobal[name] = res.config;
+      secretBearingGlobal[finalName] = res.config;
       for (const v of res.variables) {
         variableChecklist.push({
-          server: name,
-          targetPlugin: mcpPluginName,
+          server: finalName,
+          originalServer: finalName !== name ? name : undefined,
+          targetPlugin,
           variable: v.name,
           title: v.title,
           sourceLabel,
@@ -291,7 +525,7 @@ export function convertClaudeMcps(
         });
       }
     } else {
-      secretFreeGlobal[name] = res.config;
+      secretFreeGlobal[finalName] = res.config;
     }
   };
 
@@ -381,6 +615,8 @@ export function convertClaudeMcps(
     projectMcps,
     workspaceMcpConfig,
     skippedDuplicates,
+    renamedServers,
+    serverNameMap,
     unsupported,
     warnings,
     variableChecklist,

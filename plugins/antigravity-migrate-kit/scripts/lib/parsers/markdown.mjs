@@ -7,7 +7,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { LIMITS } from "../constants.mjs";
-import { slugifyKebab, stripBom } from "../fs-safe.mjs";
+import { isPathInside, slugifyKebab, stripBom } from "../fs-safe.mjs";
 import { isHardBlockedPath } from "../security/allowlist.mjs";
 
 /**
@@ -87,20 +87,24 @@ function replaceOutsideInlineCode(line, replacer) {
  * Rewrites Claude bare `@path/to/file` includes to Antigravity `@[label](path/to/file)`
  * while blocking credential paths and ignoring emails, @scope/pkg, and code fences/inline code.
  */
-export function rewriteAtIncludes(markdown, { baseDir = null, homeDir = null } = {}) {
+export function rewriteAtIncludes(
+  markdown,
+  { baseDir = null, homeDir = null, workspaceScoped = false, workspaceRoot = null } = {},
+) {
   const annotated = annotateCodeFences(markdown);
   const rewrittenPaths = [];
   const blockedIncludes = [];
+  const outsideWorkspaceIncludes = [];
   let expandedExtraBytes = 0;
 
   const outLines = annotated.map(({ line, inFence }) => {
     if (inFence) return line;
     return replaceOutsideInlineCode(line, (segment) =>
       segment.replace(
-        /(^|[\s(])@((?:\.\.?\/|~\/|[A-Za-z0-9_.-]+\/)[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})(?=$|[\s),.;:])/g,
+        /(^|[\s(])@((?:\.\.?\/|~\/|\/|[A-Za-z0-9_.-]+\/)[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})(?=$|[\s),.;:])/g,
         (full, prefix, rawPath) => {
           if (
-            !/^(?:\.\.?\/|~\/)/.test(rawPath) &&
+            !/^(?:\.\.?\/|~\/|\/)/.test(rawPath) &&
             !/\.(?:md|txt|json|yaml|yml|toml|rules)$/i.test(rawPath)
           ) {
             return full;
@@ -109,6 +113,8 @@ export function rewriteAtIncludes(markdown, { baseDir = null, homeDir = null } =
           let candidate = rawPath;
           if (rawPath.startsWith("~/") && homeDir) {
             candidate = path.join(homeDir, rawPath.slice(2));
+          } else if (path.isAbsolute(rawPath)) {
+            candidate = rawPath;
           } else if (baseDir) {
             candidate = path.resolve(baseDir, rawPath);
           }
@@ -127,6 +133,16 @@ export function rewriteAtIncludes(markdown, { baseDir = null, homeDir = null } =
           ) {
             blockedIncludes.push(rawPath);
             return `${prefix}[blocked-credential-include-removed]`;
+          }
+
+          // Antigravity 1.5.32+ blocks workspace-scoped @[label](path) includes outside workspace root (~, ../, /).
+          if (workspaceScoped) {
+            const lexicalOutside = rawPath.startsWith("~/") || rawPath.startsWith("/") || rawPath.startsWith("../");
+            const resolvedOutside = workspaceRoot ? !isPathInside(realCand, workspaceRoot) : false;
+            if (lexicalOutside || resolvedOutside) {
+              outsideWorkspaceIncludes.push(rawPath);
+              return `${prefix}\`${rawPath}\``;
+            }
           }
 
           const label = path.basename(rawPath);
@@ -153,13 +169,14 @@ export function rewriteAtIncludes(markdown, { baseDir = null, homeDir = null } =
     body,
     rewrittenPaths,
     blockedIncludes,
+    outsideWorkspaceIncludes,
     bodyBytes: Buffer.byteLength(body, "utf8"),
     expandedBytes: Buffer.byteLength(body, "utf8") + expandedExtraBytes,
   };
 }
 
 const CORE_SECTION_PRIORITY_RE =
-  /^(?:goal|overview|purpose|when to use|quick start|instructions|workflow|procedure|steps|usage|definition of done|constraints|guardrails|rules|safety|input parameters)$/i;
+  /^(?:goal|overview|purpose|when to use|quick start|instructions|workflow|procedure|steps|the run|process|methodology|execution|usage|definition of done|constraints|guardrails|rules|safety|input parameters)$/i;
 
 function splitByHeadingLevel(markdown, level) {
   const annotated = annotateCodeFences(markdown);
@@ -274,10 +291,49 @@ export function splitOversizedMarkdown(
   }));
 
   const staySet = new Set();
+  const partialCoreContent = new Map();
+
   for (const sec of annotatedSections.filter((s) => s.isCore)) {
     if (currentBytes + sec.bytes + 2 <= targetBudget) {
       staySet.add(sec.idx);
       currentBytes += sec.bytes + 2;
+      continue;
+    }
+    // If an oversized core section (e.g. `## The run`) has `### ` sub-headings, split at H3
+    // so core steps stay in SKILL.md and only bulky sub-steps move to references/.
+    const subParts = splitByHeadingLevel(sec.content, 3);
+    if (subParts.length > 2) {
+      const subLead = subParts[0]?.title === null ? subParts[0].content : "";
+      const subItems = subParts[0]?.title === null ? subParts.slice(1) : subParts;
+      const keptSubs = [];
+      let subBytes = Buffer.byteLength(subLead, "utf8");
+      if (currentBytes + subBytes + 2 <= targetBudget) {
+        const subRefNotes = [];
+        for (let si = 0; si < subItems.length; si += 1) {
+          const item = subItems[si];
+          const itemBytes = Buffer.byteLength(item.content, "utf8");
+          if (currentBytes + subBytes + itemBytes + 4 <= targetBudget) {
+            keptSubs.push(item.content);
+            subBytes += itemBytes + 2;
+          } else {
+            const fileName = nextRefFileName(item.title || `${sec.title}-part-${si + 1}`, si + 1);
+            extracted.push({
+              fileName,
+              title: item.title || `${sec.title} (Part ${si + 1})`,
+              content: `${item.content.trim()}\n`,
+            });
+            subRefNotes.push(`### ${item.title || `Part ${si + 1}`}\n\nSee \`references/${fileName}\` via \`read_file\`.`);
+          }
+        }
+        if (keptSubs.length > 0) {
+          const assembledCore = [subLead.trimEnd(), ...keptSubs.map((s) => s.trimEnd()), ...subRefNotes]
+            .filter(Boolean)
+            .join("\n\n");
+          partialCoreContent.set(sec.idx, assembledCore);
+          staySet.add(sec.idx);
+          currentBytes += Buffer.byteLength(assembledCore, "utf8") + 2;
+        }
+      }
     }
   }
   for (const sec of annotatedSections.filter((s) => !s.isCore)) {
@@ -289,7 +345,7 @@ export function splitOversizedMarkdown(
 
   for (const sec of annotatedSections) {
     if (staySet.has(sec.idx)) {
-      kept.push(sec.content);
+      kept.push(partialCoreContent.get(sec.idx) ?? sec.content);
     } else {
       const fileName = nextRefFileName(sec.title, sec.idx + 1);
       extracted.push({
@@ -335,6 +391,37 @@ export function splitOversizedMarkdown(
     extracted.push({ fileName, title, content: `${popped.trim()}\n` });
     refTableLines.push(`- \`references/${fileName}\` — ${title}`);
     finalBody = assemble(kept);
+  }
+
+  // Final guarantee: if introText + refTable still exceeds maxBytes (e.g. giant intro + huge ref list),
+  // extract introText into references/ so finalBytes ALWAYS fits <= maxBytes.
+  if (Buffer.byteLength(finalBody, "utf8") > maxBytes && introText.trim().length > 0) {
+    const refTableBytes = Buffer.byteLength(refTableLines.join("\n") + "\n\n", "utf8");
+    const availForIntro = Math.max(512, maxBytes - refTableBytes - 200);
+    const chunks = splitChunkByParagraphsOutsideFences(introText, availForIntro);
+    if (chunks.length > 1) {
+      introText = chunks[0];
+      for (let c = 1; c < chunks.length; c += 1) {
+        const fileName = nextRefFileName(`overview-extra-${c}`, c);
+        extracted.push({
+          fileName,
+          title: `Overview (Extra Part ${c})`,
+          content: `${chunks[c].trim()}\n`,
+        });
+        refTableLines.push(`- \`references/${fileName}\` — Overview (Extra Part ${c})`);
+      }
+      finalBody = assemble(kept);
+    } else if (Buffer.byteLength(finalBody, "utf8") > maxBytes) {
+      const fileName = nextRefFileName("overview", 0);
+      extracted.unshift({
+        fileName,
+        title: "Overview",
+        content: `${introText.trim()}\n`,
+      });
+      refTableLines.splice(4, 0, `- \`references/${fileName}\` — Overview`);
+      introText = "";
+      finalBody = assemble(kept);
+    }
   }
 
   return {

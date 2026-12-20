@@ -6,7 +6,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { LIMITS } from "../../constants.mjs";
-import { readTextUtf8, slugifyKebab } from "../../fs-safe.mjs";
+import { readTextUtf8, slugifyKebab, statFollowingSymlink } from "../../fs-safe.mjs";
 import { splitFrontmatter } from "../../parsers/frontmatter.mjs";
 import { assertPathNotHardBlocked } from "../../security/allowlist.mjs";
 import { createPathResolver } from "./path-resolver.mjs";
@@ -84,7 +84,7 @@ export function convertClaudeAutoMemory(
   const maxAgeMs = memoryMaxAgeDays * 24 * 60 * 60 * 1000;
   const projDirs = fs
     .readdirSync(projectsDir, { withFileTypes: true })
-    .filter((d) => d.isDirectory())
+    .filter((d) => Boolean(statFollowingSymlink(path.join(projectsDir, d.name))?.stat.isDirectory()))
     .sort((a, b) => a.name.localeCompare(b.name));
 
   stats.projectDirsScanned = projDirs.length;
@@ -122,7 +122,10 @@ export function convertClaudeAutoMemory(
 
     const mdFiles = fs
       .readdirSync(memDir, { withFileTypes: true })
-      .filter((f) => f.isFile() && f.name.toLowerCase().endsWith(".md"))
+      .filter((f) => {
+        if (!f.name.toLowerCase().endsWith(".md")) return false;
+        return Boolean(statFollowingSymlink(path.join(memDir, f.name))?.stat.isFile());
+      })
       .sort((a, b) => a.name.localeCompare(b.name));
 
     const existingNames = new Set(mdFiles.map((f) => f.name));

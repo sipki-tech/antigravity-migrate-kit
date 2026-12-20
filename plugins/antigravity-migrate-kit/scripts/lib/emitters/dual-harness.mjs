@@ -12,6 +12,7 @@ import { PLUGIN_VERSION } from "../constants.mjs";
 import {
   ensureDirSafe,
   readTextUtf8,
+  removePathSafe,
   safeCopyDirectoryMaterialized,
   slugifyKebab,
   writeJsonAtomic,
@@ -45,6 +46,7 @@ function assertNotClaudePath(relPath) {
 
 export function emitDualHarnessOverlay(ir, { stagingDir, projectDir, writePolicy = {} }) {
   const overlayDir = path.join(stagingDir, "dual-harness");
+  if (fs.existsSync(overlayDir)) removePathSafe(overlayDir, writePolicy);
   ensureDirSafe(overlayDir, writePolicy);
   const emittedFiles = [];
   const gitExcludeLines = [];
@@ -55,9 +57,9 @@ export function emitDualHarnessOverlay(ir, { stagingDir, projectDir, writePolicy
     emittedFiles.push(relPath);
   };
 
-  const writeRelJson = (relPath, data) => {
+  const writeRelJson = (relPath, data, opts = {}) => {
     assertNotClaudePath(relPath);
-    writeJsonAtomic(path.join(overlayDir, relPath), data, { writePolicy });
+    writeJsonAtomic(path.join(overlayDir, relPath), data, { ...opts, writePolicy });
     emittedFiles.push(relPath);
   };
 
@@ -126,6 +128,7 @@ export function emitDualHarnessOverlay(ir, { stagingDir, projectDir, writePolicy
       safeCopyDirectoryMaterialized(sk.sourceDir, dstDir, {
         writePolicy,
         skipRelativePaths: new Set(["SKILL.md"]),
+        skipDotEntries: true,
       });
       // Record all materialized support files in emittedFiles so apply transfers them too!
       const collectCopied = (dir, relBase) => {
@@ -177,10 +180,10 @@ export function emitDualHarnessOverlay(ir, { stagingDir, projectDir, writePolicy
 
   // 6. Workspace .mcp.json
   if (ir.mcps.workspaceMcpConfig) {
-    writeRelJson(`${compPrefix}mcp_config.json`, ir.mcps.workspaceMcpConfig);
+    writeRelJson(`${compPrefix}mcp_config.json`, ir.mcps.workspaceMcpConfig, { mode: 0o600 });
   }
 
-  // Emit or merge staging-relative ai-queue.json (supports --mode both without dropping project items!).
+  // Emit or merge staging-relative ai-queue.json (supports --mode both without duplicate entries on re-stage!).
   const projectAiQueue = ir.aiQueue
     .filter((item) => item.scope === "project")
     .map((item) => ({
@@ -190,8 +193,12 @@ export function emitDualHarnessOverlay(ir, { stagingDir, projectDir, writePolicy
   const aiQueuePath = path.join(stagingDir, "ai-queue.json");
   if (fs.existsSync(aiQueuePath)) {
     const existingQueue = JSON.parse(readTextUtf8(aiQueuePath));
-    const merged = [...(Array.isArray(existingQueue) ? existingQueue : []), ...projectAiQueue];
-    writeJsonAtomic(aiQueuePath, merged, { writePolicy });
+    const mergedMap = new Map();
+    for (const item of [...(Array.isArray(existingQueue) ? existingQueue : []), ...projectAiQueue]) {
+      const key = `${item.kind || ""}::${item.targetRelPath || ""}::${item.sourcePath || ""}`;
+      if (!mergedMap.has(key)) mergedMap.set(key, item);
+    }
+    writeJsonAtomic(aiQueuePath, Array.from(mergedMap.values()), { writePolicy });
   } else {
     writeJsonAtomic(aiQueuePath, projectAiQueue, { writePolicy });
   }

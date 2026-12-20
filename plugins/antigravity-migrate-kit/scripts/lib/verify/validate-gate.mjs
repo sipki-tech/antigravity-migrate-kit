@@ -5,8 +5,8 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { DUAL_HARNESS_ALLOWED_SHADOW_RE } from "../constants.mjs";
-import { readTextUtf8 } from "../fs-safe.mjs";
+import { DUAL_HARNESS_ALLOWED_SHADOW_RE, LIMITS } from "../constants.mjs";
+import { hasUtf8Bom, readTextUtf8 } from "../fs-safe.mjs";
 import { runAgy } from "../sandbox.mjs";
 import { scanTreeForSecrets } from "../security/secrets.mjs";
 import { lintPluginBlindSpots } from "./blind-spots.mjs";
@@ -182,6 +182,39 @@ export function runThreeGateVerification(
       dualHarness: true,
       isWorkspaceAgentsDir: true,
     });
+    // Also validate sibling root AGENTS.md (e.g. dual-harness/AGENTS.md) for BOM, symlink, and 24 KB cap.
+    const parentRoot = path.basename(wsAgentsDir) === ".agents" ? path.dirname(wsAgentsDir) : wsAgentsDir;
+    const rootAgentsMd = path.join(parentRoot, "AGENTS.md");
+    if (fs.existsSync(rootAgentsMd)) {
+      const lst = fs.lstatSync(rootAgentsMd);
+      if (lst.isSymbolicLink()) {
+        g2.errors.push({
+          severity: "error",
+          file: "AGENTS.md",
+          code: "SYMLINK_FORBIDDEN",
+          message: "Root AGENTS.md must not be a symlink.",
+        });
+      } else if (lst.isFile()) {
+        const buf = fs.readFileSync(rootAgentsMd);
+        if (hasUtf8Bom(buf)) {
+          g2.errors.push({
+            severity: "error",
+            file: "AGENTS.md",
+            code: "UTF8_BOM_FORBIDDEN",
+            message: "UTF-8 BOM detected in AGENTS.md.",
+          });
+        }
+        if (buf.length > LIMITS.MAX_FILE_BYTES) {
+          g2.errors.push({
+            severity: "error",
+            file: "AGENTS.md",
+            code: "RULE_EXCEEDS_24KB",
+            message: `Root AGENTS.md (${buf.length} B) exceeds 24,000 B cap.`,
+          });
+        }
+      }
+      g2.ok = g2.errors.length === 0;
+    }
     blindSpotResults.push({ pluginDir: wsAgentsDir, ...g2 });
     errorCount += g2.errors.length;
     warningCount += g2.warnings.length;

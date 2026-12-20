@@ -107,22 +107,47 @@ function getToolCategory(toolName) {
     return "write_file";
   }
   if (n === "run_command") return "command";
-  if (n === "call_mcp_tool") return "mcp";
+  if (n === "call_mcp_tool" || n.startsWith("mcp_")) return "mcp";
   return n;
 }
+
+const WEB_DOMAIN_TOOLS = new Set([
+  "read_url",
+  "read_url_content",
+  "fetch_url",
+  "web_fetch",
+  "search_web",
+  "browse_url",
+  "invoke_subagent",
+]);
 
 function normalizeCandidatePaths(targetPath, cwd) {
   const raw = String(targetPath || "").replace(/\\\\/g, "/");
   if (!raw) return [];
-  const candidates = new Set([raw, raw.replace(/^\\.\\//, "")]);
-  if (cwd && path.isAbsolute(raw)) {
-    const rel = path.relative(cwd, raw).replace(/\\\\/g, "/");
+  const candidates = new Set();
+  const addNorm = (p) => {
+    if (!p) return;
+    const norm = path.posix.normalize(p.replace(/\\\\/g, "/"));
+    candidates.add(norm);
+    candidates.add(norm.replace(/^\\.\\//, ""));
+    if (!norm.startsWith("/") && !norm.startsWith("..")) {
+      candidates.add("./" + norm.replace(/^\\.\\//, ""));
+    }
+  };
+  addNorm(raw);
+  if (cwd) {
+    const abs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(cwd, raw);
+    const rel = path.relative(cwd, abs).replace(/\\\\/g, "/");
+    addNorm(abs);
     if (rel && !rel.startsWith("..")) {
-      candidates.add(rel);
-      candidates.add("./" + rel);
+      addNorm(rel);
     }
   }
   return Array.from(candidates);
+}
+
+function escapeRe(s) {
+  return String(s || "").replace(/[.*+?^\${}()|[\\]\\\\]/g, "\\\\$&");
 }
 
 function matchesRule(rule, toolName, args, cwd) {
@@ -139,7 +164,7 @@ function matchesRule(rule, toolName, args, cwd) {
     return pathCandidates.some((c) => regexes.some((re) => re.test(c)));
   }
   if (rule.matchType === "file-prefix" && cat === rule.action && pathCandidates.length > 0) {
-    const pref = String(rule.value || "").replace(/^\\.\\//, "").replace(/\\/+$/, "");
+    const pref = path.posix.normalize(String(rule.value || "").replace(/^\\.\\//, "").replace(/\\/+$/, ""));
     return pathCandidates.some(
       (c) => c === pref || c.startsWith(pref + "/") || c.includes("/" + pref + "/"),
     );
@@ -156,17 +181,35 @@ function matchesRule(rule, toolName, args, cwd) {
     return regexes.some((re) => re.test(cmd.trim()));
   }
   if (rule.matchType === "exact-domain") {
+    const isWebTool = WEB_DOMAIN_TOOLS.has(toolName) || cat === "mcp";
+    if (!isWebTool) return false;
     const serialized = JSON.stringify(args || {});
     const hostRe = new RegExp(
-      "https?://" + String(rule.value || "").replace(/[.*+?^\${}()|[\\]\\\\]/g, "\\\\$&") + "(?:[:/\\\"'\\\\s]|$)",
+      "https?://" + escapeRe(rule.value) + "(?:[:/\\\"'\\\\s]|$)",
       "i",
     );
     return hostRe.test(serialized);
   }
   if (rule.matchType === "mcp" && cat === "mcp") {
-    const srv = String(args?.ServerName || args?.serverName || "");
-    const t = String(args?.ToolName || args?.toolName || "");
-    return srv === rule.server && (rule.tool === "*" || t === rule.tool);
+    const serverCandidates = [
+      rule.server,
+      rule.renamedServer,
+      rule.targetPlugin && (rule.renamedServer || rule.server)
+        ? rule.targetPlugin + "_" + (rule.renamedServer || rule.server)
+        : null,
+    ].filter(Boolean);
+    if (toolName === "call_mcp_tool") {
+      const srv = String(args?.ServerName || args?.serverName || "");
+      const t = String(args?.ToolName || args?.toolName || "");
+      const srvMatches = serverCandidates.some((s) => srv === s || srv.endsWith("_" + s));
+      return srvMatches && (rule.tool === "*" || t === rule.tool);
+    }
+    if (String(toolName || "").startsWith("mcp_")) {
+      const toolPat = rule.tool === "*" ? ".+" : escapeRe(rule.tool) + "$";
+      return serverCandidates.some((s) =>
+        new RegExp("^mcp_(?:.+_)?" + escapeRe(s) + "_" + toolPat).test(toolName),
+      );
+    }
   }
   return false;
 }

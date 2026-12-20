@@ -1,6 +1,9 @@
-// Canonical registries, limits, allowlists, and agy 1.5.18 runtime invariants.
+// Canonical registries, limits, allowlists, and agy 1.6.1 runtime invariants.
 
-export const PLUGIN_VERSION = "0.1.0";
+export const PLUGIN_VERSION = "0.2.0";
+
+export const DEFAULT_CORE_PLUGIN_NAME = "claude-kit";
+export const DEFAULT_MCP_PLUGIN_NAME = "claude-mcp";
 
 export const LIMITS = Object.freeze({
   MAX_FILE_BYTES: 24_000,
@@ -13,11 +16,14 @@ export const LIMITS = Object.freeze({
   MAX_HOOK_TIMEOUT: 30,
   MAX_SUGGESTED_PROMPTS: 3,
   DEFAULT_MEMORY_MAX_AGE_DAYS: 180,
+  MCP_PREFIX_WARN_LEN: 32,
+  MCP_PREFIX_MAX_LEN: 64,
 });
 
 export const KEBAB_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 export const SEMVER_RE = /^\d+\.\d+\.\d+(-[\w.]+)?$/;
 export const SHA256_RE = /^[a-f0-9]{64}$/i;
+export const MCP_PREFIX_CHARSET_RE = /^[A-Za-z0-9_-]+$/;
 
 // Exact 19 canonical native subagent tools in agy 1.5.17 / 1.5.18.
 export const NATIVE_AGENT_TOOLS = new Set([
