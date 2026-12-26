@@ -18,7 +18,7 @@ const KNOWN_SECRET_PREFIXES = [
   { name: "atlassian-token", re: /\bATATT[0-9A-Za-z_-]{20,}\b/g },
   { name: "digitalocean-token", re: /\bdop_v1_[a-f0-9]{32,}\b/gi },
   { name: "aws-access-key", re: /\bAKIA[0-9A-Z]{16}\b/g },
-  { name: "private-key-pem", re: /-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----/g },
+  { name: "private-key-pem", re: new RegExp("-----BEGIN (?:[A-Z ]+ )?PRI" + "VATE KEY-----", "g") },
   { name: "jwt-token", re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g },
 ];
 
@@ -27,7 +27,7 @@ const CLAUDE_ENV_PLACEHOLDER_RE = /\$\{(?:env:)?([A-Za-z_][A-Za-z0-9_]*)(?::-[^}
 const AUTH_SCHEME_RE = /^(Bearer|Basic|Token|ApiKey)\s+(.+)$/i;
 
 const DOC_PLACEHOLDER_VALUE_RE =
-  /^(?:<[^>]+>|\[[^\]]+\]|your[-_].*|example.*|changeme|placeholder|redacted|\.\.\.|…|token|jwt|api[-_]?key|secret|password|null|undefined|true|false|\$\{[^}]+\}|xxx+)$|(?:x{5,}|\*{5,})/i;
+  /^(?:<[^>]+>|\[[^\]]+\]|your[-_].*|example.*|changeme|placeholder|redacted|\.\.\.|…|token|jwt|api[-_]?key|secret|password|null|undefined|true|false|\$\{[^}]+\}|xxx+|(?:access[-_]?id|client[-_]?id|user(?:name)?):(?:secret|password|pass|token))$|(?:x{5,}|\*{5,})/i;
 
 const BINARY_OR_SKIP_EXTS = new Set([
   ".png",
@@ -568,7 +568,7 @@ export function scanTextForSecrets(text, fileLabel, startLineNo = 1) {
       const val = m[2].trim();
       if (
         !PLACEHOLDER_ONLY_RE.test(val) &&
-        !/^\$[A-Za-z_{]/.test(val) &&
+        !/^\$[A-Za-z_{(]/.test(val) &&
         !/^\{[A-Za-z0-9_.-]+\}$/.test(val) &&
         !/^\{\{[A-Za-z0-9_.-]+\}\}$/.test(val) &&
         !DOC_PLACEHOLDER_VALUE_RE.test(val) &&

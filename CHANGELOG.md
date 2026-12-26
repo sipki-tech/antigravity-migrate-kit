@@ -5,6 +5,33 @@ All notable changes to `antigravity-migrate-kit` will be documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-26
+
+### Changed
+- **Standalone skills & split v2 plugins by default (`migrate-cli.mjs`, `index.mjs`, `plugin-bundle.mjs`, `standalone-skills.mjs`):**
+  - `--skills-target` defaults to `"standalone"` (emitting global skills to `$STAGING/skills/` -> `~/.gemini/config/skills/` and project skills to `$STAGING/project-skills/` -> `.agents/skills/`, with `--skills-target plugin` preserved as fallback).
+  - `--plugins-target` defaults to `"split"`, converting each importable Claude `installed_plugins.json` v2 plugin into its own isolated Antigravity plugin under `$STAGING/plugins/<name>/` with preserved manifest metadata (auto-shortening names to `<= 20` chars / `<= 16` chars for `<base>-mcp` only when MCP servers exist; `--plugins-target merge` preserved as fallback).
+  - `--symlinks` defaults to `"skip-shared"` using normalized `SKILL.md` content comparison against `~/.agents/skills`: identical copies/symlinks are skipped with one aggregated `SHARED_SKILLS_SKIPPED_SUMMARY` warning while distinct colliding skills are preserved via `claude-<name>` disambiguation (`SKILL_RENAMED_SHARED_COLLISION`).
+  - Moved staged plugin directories under `$STAGING/plugins/<name>/` and suppressed empty `claude-kit` bundles when no core rules, preferences, bundled skills, memory archive, agents, hooks, or core MCPs exist.
+  - Updated `--prepare-smoke-workspace` to mirror both `$STAGING/plugins/*` and `$STAGING/skills/*` into `<smoke>/.agents/{plugins,skills}/`.
+
+### Added
+- **Standalone skill emitter, atomic apply, and SHA-256 rollback (`standalone-skills.mjs`, `fs-safe.mjs`, `apply.mjs`, `rollback.mjs`):**
+  - Added `copyRawDirectorySnapshot` preserving dotfiles, internal symlinks, and POSIX modes verbatim.
+  - Extended `apply` (receipt `version: "2"`) and `rollback` to handle standalone and workspace skills atomically: removes newly installed skills, restores snapshotted pre-existing skill directories or symlinks, refuses overwriting non-directory files, and blocks rollback on post-apply SHA-256 drift unless `--force` is passed.
+- **Two-pass cross-skill & agent path rewriting (`skills.mjs`, `agents.mjs`, `plugin-bundle.mjs`, `dual-harness.mjs`):**
+  - Added `compareSkillMdIdentity`, `rewriteClaudePathVars` (routing `$HOME`, `${HOME}`, `~`, literal source home -> `$HOME`, and `${CLAUDE_PLUGIN_ROOT}` skill references across `standalone`, `plugin`, `shared-agents`, and `project` targets), `rewriteAuxiliarySkillDocs` (atomically rewriting `.md`/`.txt` auxiliary docs while leaving `.py`/`.js`/`.mjs`/`.ts`/`.sh`/`.json` untouched), and agent-body rewriting for both `.claude/skills/<orig>/` and relative `skills/<orig>/` references.
+  - Added pre-existing `~/.gemini/config/skills/` collision preservation (`SKILL_COLLIDES_EXISTING_GEMINI_SKILL`), explicit `SKIP_CLAUDE_SYNCED_BUILTIN_CACHE` for `~/.claude/skills/synced`, full `~/.agents/skills/` 24 KB scan (`SHARED_SKILL_OVER_24KB`), and `externalRepoSymlinksMaterialized` tracking.
+- **`<skills>` 40 KB catalog budget & `disable-model-invocation` provenance guards (`discover.mjs`, `report.mjs`, `validate-gate.mjs`, `blind-spots.mjs`, `secrets.mjs`):**
+  - Measured existing active `<skills>` catalog bytes in `discover.mjs` (`~/.gemini/config/skills/`, `~/.agents/skills/`, enabled plugins via `config.json`), projected total active bytes and top suite contributors in `report.mjs` (`SKILLS_CATALOG_BUDGET_OVERFLOW`), and attached `skillsBudget` + `STAGED_SKILLS_CATALOG_EXCEEDS_40KB` warning to `verify --json` (overridable via `--allow-skills-budget-overflow`).
+  - Added `--slash-only-skills <csv-globs>` (matching post-disambiguation `finalName`) for explicit opt-in slash-only skills, `UNEXPECTED_DISABLE_MODEL_INVOCATION` error blocking `apply` if a model-invocable skill gains `disable-model-invocation: true`, `MASS_DISABLE_MODEL_INVOCATION` heuristic warning when verifying targets without `staging-manifest.json`, `SKILL_STALE_CLAUDE_PATH` / `AGENT_STALE_CLAUDE_PATH` detection (exempting historical `migrated-memory` archives), `SKILL_FORBIDDEN_GREP_SEARCH_PROSE` detection, and reduced Gate 3 false positives on shell `$(...)` command substitutions and `accessId:secret` documentation placeholders.
+- **`agy 1.6.4` blind-spot alignment (`constants.mjs`, `blind-spots.mjs`):**
+  - Tightened `auth.json` validation to `VALID_AUTH_TYPES = {"oauth2", "api_key"}`, `VALID_AUTH_DELIVERIES = {"", "env"}`, and strict rejection of unknown root/provider keys (`bearer`, `basic`, `header`, `file`).
+  - Added root-only `contextProviders` validation on `agents/*.md` (`AGENT_CONTEXT_PROVIDERS_ROOT_ONLY` when `mainAgent: false`, `AGENT_INVALID_CONTEXT_PROVIDERS` when non-array).
+
+### Backlog
+- Automated migration of Claude Code themes into `agy 1.6.1+` `themes/*.json` format.
+
 ## [0.2.0] - 2026-12-20
 
 ### Changed

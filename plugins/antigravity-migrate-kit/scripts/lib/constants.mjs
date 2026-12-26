@@ -1,6 +1,6 @@
 // Canonical registries, limits, allowlists, and agy 1.6.1 runtime invariants.
 
-export const PLUGIN_VERSION = "0.2.0";
+export const PLUGIN_VERSION = "0.3.0";
 
 export const DEFAULT_CORE_PLUGIN_NAME = "claude-kit";
 export const DEFAULT_MCP_PLUGIN_NAME = "claude-mcp";
@@ -18,6 +18,10 @@ export const LIMITS = Object.freeze({
   DEFAULT_MEMORY_MAX_AGE_DAYS: 180,
   MCP_PREFIX_WARN_LEN: 32,
   MCP_PREFIX_MAX_LEN: 64,
+  MAX_SKILLS_CATALOG_BYTES: 40_000,
+  WARN_SKILLS_CATALOG_BYTES: 34_000,
+  MASS_DISABLE_MODEL_MIN_COUNT: 10,
+  MASS_DISABLE_MODEL_RATIO: 0.5,
 });
 
 export const KEBAB_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
@@ -81,8 +85,25 @@ export const KNOWN_HOOK_EVENTS = [
 ];
 export const GROUPED_HOOK_EVENTS = new Set(["PreToolUse", "PostToolUse"]);
 export const BUILTIN_MCP_COMMANDS = new Set(["node", "npx"]);
-export const VALID_AUTH_TYPES = new Set(["oauth2", "api_key", "bearer", "basic"]);
-export const VALID_AUTH_DELIVERIES = new Set(["env", "header", "file"]);
+export const VALID_AUTH_TYPES = new Set(["oauth2", "api_key"]);
+export const VALID_AUTH_DELIVERIES = new Set(["", "env"]);
+export const ALLOWED_AUTH_PROVIDER_KEYS = new Set([
+  "type",
+  "domains",
+  "clis",
+  "oauth2",
+  "ssoproxy",
+  "delivery",
+  "env",
+  "optional",
+  "basicAuthUsers",
+  "additionalAllowedUnauthenticatedHTTPHosts",
+  "identity",
+  "setupUrl",
+]);
+
+export const STALE_CLAUDE_SKILL_PATH_RE =
+  /(?:\$\{HOME\}|\$HOME|~|\/Users\/[^/\s"'`]+|\/home\/[^/\s"'`]+)\/\.claude\/skills\/|\$\{CLAUDE_SKILL_DIR\}|\$\{CLAUDE_PLUGIN_ROOT\}/;
 
 export const ALLOWED_MANIFEST_KEYS = new Set([
   "$schema",

@@ -336,6 +336,54 @@ export function convertClaudeRules(discovery, opts = {}) {
     }
   }
 
+  const extraClaudeMds = [
+    ...(opts.extraClaudeMdPath ? [opts.extraClaudeMdPath] : []),
+    ...(Array.isArray(opts.extraClaudeMdPaths) ? opts.extraClaudeMdPaths : []),
+  ];
+  for (const extraMd of extraClaudeMds) {
+    if (!extraMd || !fs.existsSync(extraMd)) continue;
+    assertPathNotHardBlocked(extraMd);
+    const parsed = splitFrontmatter(readTextUtf8(extraMd));
+    const hasAgentsMd = globalRules.some((r) => r.targetRelPath === "rules/AGENTS.md");
+    trackAndBuildRule({
+      scope: "global",
+      sourcePath: extraMd,
+      targetRelPath: hasAgentsMd
+        ? allocateUniqueRulePath("rules", "plugin-claude", usedGlobalRelPaths)
+        : "rules/AGENTS.md",
+      isPlainAgentsMd: !hasAgentsMd,
+      frontmatter: hasAgentsMd ? { trigger: "always_on" } : null,
+      rawBody: parsed.body,
+      baseDir: path.dirname(extraMd),
+    });
+  }
+
+  const extraRuleDirsList = [
+    ...(opts.extraRulesDir ? [opts.extraRulesDir] : []),
+    ...(Array.isArray(opts.extraRuleDirs) ? opts.extraRuleDirs : []),
+  ];
+  for (const extraDir of extraRuleDirsList) {
+    if (!extraDir || !fs.existsSync(extraDir)) continue;
+    for (const file of walkMarkdownFiles(extraDir)) {
+      assertPathNotHardBlocked(file.full);
+      const parsed = splitFrontmatter(readTextUtf8(file.full));
+      const targetRelPath = allocateUniqueRulePath(
+        "rules",
+        file.rel.replace(/\.md$/i, "").replace(/\//g, "-"),
+        usedGlobalRelPaths,
+      );
+      trackAndBuildRule({
+        scope: "global",
+        sourcePath: file.full,
+        targetRelPath,
+        isPlainAgentsMd: false,
+        frontmatter: buildRuleFrontmatter(parsed.data, file.full),
+        rawBody: parsed.body,
+        baseDir: path.dirname(file.full),
+      });
+    }
+  }
+
   // 2. Project workspace rules (load BOTH root CLAUDE.md and .claude/CLAUDE.md when both exist!)
   if (discovery.projectDir && fs.existsSync(discovery.projectDir)) {
     const topClaudeMd = path.join(discovery.projectDir, "CLAUDE.md");

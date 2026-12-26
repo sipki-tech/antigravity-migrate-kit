@@ -1,15 +1,12 @@
-// Idempotent SHA-256 hash-verified rollback for sandbox and live applies.
-// Preserves plugins installed post-migration (uses `agy plugin uninstall` instead of
-// overwriting config.json wholesale) and surgically strips only our `.git/info/exclude` block.
-
 import fs from "node:fs";
 import path from "node:path";
 import {
   assertSafeWritePath,
+  copyRawDirectorySnapshot,
+  ensureDirSafe,
   isPathInside,
   readTextUtf8,
   removePathSafe,
-  safeCopyDirectoryMaterialized,
   sha256File,
   sha256Tree,
   writeBufferAtomic,
@@ -70,6 +67,24 @@ function diffTrees(expectedHashes, currentHashes) {
   return drifted;
 }
 
+function snapshotCurrentTargetTree(targetPath) {
+  try {
+    const lst = fs.lstatSync(targetPath);
+    if (lst.isSymbolicLink()) {
+      return { ".": `symlink:${fs.readlinkSync(targetPath)}` };
+    }
+    if (lst.isDirectory()) {
+      return sha256Tree(targetPath);
+    }
+    if (lst.isFile()) {
+      return { ".": sha256File(targetPath) };
+    }
+  } catch {
+    return {};
+  }
+  return {};
+}
+
 function removeGitExcludeBlock(excludePath, writePolicy) {
   if (!fs.existsSync(excludePath)) return;
   const current = readTextUtf8(excludePath);
@@ -118,13 +133,24 @@ export function rollbackMigration(
     };
   }
 
-  // Verify SHA-256 integrity of migrated artifacts before rolling back.
   const driftedItems = [];
   for (const p of receipt.plugins || []) {
-    const curTree = sha256Tree(p.dstPluginDir);
+    const curTree = snapshotCurrentTargetTree(p.dstPluginDir);
     const diff = diffTrees(p.postTreeHashes, curTree);
     if (diff.length > 0) {
       driftedItems.push({ kind: "plugin", name: p.name, driftedFiles: diff });
+    }
+  }
+  for (const sk of receipt.skills || []) {
+    const curTree = snapshotCurrentTargetTree(sk.dstSkillDir);
+    const diff = diffTrees(sk.postTreeHashes, curTree);
+    if (diff.length > 0) {
+      driftedItems.push({
+        kind: "skill",
+        name: sk.name,
+        path: sk.dstSkillDir,
+        driftedFiles: diff,
+      });
     }
   }
   for (const f of receipt.files || []) {
@@ -154,6 +180,15 @@ export function rollbackMigration(
         : `uninstall newly installed plugin ${p.name}`,
     );
   }
+  for (const sk of receipt.skills || []) {
+    if (!sk.existedBefore) {
+      plannedActions.push(`remove newly installed skill ${sk.name}`);
+    } else if (sk.priorKind === "symlink") {
+      plannedActions.push(`restore skill symlink ${sk.name} -> ${sk.priorSymlinkTarget}`);
+    } else {
+      plannedActions.push(`restore skill ${sk.name} from snapshot`);
+    }
+  }
   for (const f of receipt.files || []) {
     if (f.snapKey === "config.json" || f.snapKey === "import_manifest.json") continue;
     plannedActions.push(f.existed ? `restore ${f.absFile}` : `remove ${f.absFile}`);
@@ -172,12 +207,11 @@ export function rollbackMigration(
     };
   }
 
-  // Execute rollback.
   for (const p of receipt.plugins || []) {
     assertSafeWritePath(p.dstPluginDir, writePolicy);
     if (p.existedBefore && p.priorSnapshotDir && fs.existsSync(p.priorSnapshotDir)) {
       removePathSafe(p.dstPluginDir, writePolicy);
-      safeCopyDirectoryMaterialized(p.priorSnapshotDir, p.dstPluginDir, { writePolicy });
+      copyRawDirectorySnapshot(p.priorSnapshotDir, p.dstPluginDir, { writePolicy });
     } else {
       if (p.installMethod === "agy-plugin-install") {
         runAgy(["plugin", "uninstall", p.name], {
@@ -191,8 +225,29 @@ export function rollbackMigration(
     }
   }
 
+  for (const sk of receipt.skills || []) {
+    assertSafeWritePath(sk.dstSkillDir, writePolicy, { noFollowLeaf: true });
+    let targetPresent = false;
+    try {
+      fs.lstatSync(sk.dstSkillDir);
+      targetPresent = true;
+    } catch {
+      targetPresent = false;
+    }
+    if (targetPresent) {
+      removePathSafe(sk.dstSkillDir, writePolicy);
+    }
+    if (sk.existedBefore) {
+      if (sk.priorKind === "symlink" && sk.priorSymlinkTarget) {
+        ensureDirSafe(path.dirname(sk.dstSkillDir), writePolicy);
+        fs.symlinkSync(sk.priorSymlinkTarget, sk.dstSkillDir);
+      } else if (sk.priorKind === "dir" && sk.priorSnapshotDir && fs.existsSync(sk.priorSnapshotDir)) {
+        copyRawDirectorySnapshot(sk.priorSnapshotDir, sk.dstSkillDir, { writePolicy });
+      }
+    }
+  }
+
   for (const f of receipt.files || []) {
-    // Do NOT overwrite config.json / import_manifest.json wholesale (agy plugin uninstall already updated them surgically!).
     if (f.snapKey === "config.json" || f.snapKey === "import_manifest.json") continue;
     assertSafeWritePath(f.absFile, writePolicy);
     if (f.existed && f.snapPath && fs.existsSync(f.snapPath)) {

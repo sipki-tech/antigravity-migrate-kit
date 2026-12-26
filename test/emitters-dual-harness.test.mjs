@@ -170,4 +170,202 @@ describe("emitters: split plugin bundle & non-destructive dual-harness (plugin +
       assert.equal(fs.statSync(targetAgentsMd).mode & 0o777, 0o600);
     }
   });
+
+  it("splits Claude v2 plugins by default with <=20-char MCP shortening vs --plugins-target merge and suppresses empty claude-kit", () => {
+    const v2Sb = createTestSandbox("v2-split-");
+    try {
+      const longMcpPluginDir = path.join(v2Sb.claudeDir, "plugins/cache/org/super-long-enterprise-analytics-kit/1.2.3");
+      const skillsOnlyPluginDir = path.join(v2Sb.claudeDir, "plugins/cache/org/super-long-skills-only-companion/2.0.0");
+
+      const synthToken = ["tok", "v2", "split", "9988776655"].join("_");
+      v2Sb.writeJson(path.join(longMcpPluginDir, ".claude-plugin/plugin.json"), {
+        name: "super-long-enterprise-analytics-kit",
+        displayName: "Antigravity Enterprise Analytics",
+        version: "1.2.3",
+        description: "Analytics plugin with MCP",
+        license: "Apache-2.0",
+      });
+      v2Sb.writeFile(
+        path.join(longMcpPluginDir, "skills/query-metrics/SKILL.md"),
+        "---\nname: query-metrics\ndescription: Query analytics metrics.\n---\n# Query\n",
+      );
+      v2Sb.writeJson(path.join(longMcpPluginDir, ".mcp.json"), {
+        mcpServers: {
+          "analytics-reporting-api": {
+            type: "http",
+            url: "https://analytics.example.com/mcp",
+            headers: { Authorization: ["Bearer", synthToken].join(" ") },
+          },
+          "public-docs": {
+            type: "http",
+            url: "https://docs.example.com/mcp",
+          },
+        },
+      });
+
+      v2Sb.writeJson(path.join(skillsOnlyPluginDir, ".claude-plugin/plugin.json"), {
+        name: "super-long-skills-only-companion",
+        version: "2.0.0",
+        description: "Skills-only companion",
+      });
+      v2Sb.writeFile(
+        path.join(skillsOnlyPluginDir, "skills/review-pr/SKILL.md"),
+        "---\nname: review-pr\ndescription: Review pull requests.\n---\n# Review\n",
+      );
+
+      v2Sb.writeJson(path.join(v2Sb.claudeDir, "plugins/installed_plugins.json"), {
+        version: 2,
+        plugins: {
+          "super-long-enterprise-analytics-kit@org": [
+            { scope: "user", version: "1.2.3", installPath: longMcpPluginDir },
+          ],
+          "super-long-skills-only-companion@org": [
+            { scope: "user", version: "2.0.0", installPath: skillsOnlyPluginDir },
+          ],
+        },
+      });
+      v2Sb.writeJson(path.join(v2Sb.claudeDir, "settings.json"), {
+        enabledPlugins: {
+          "super-long-enterprise-analytics-kit@org": true,
+          "super-long-skills-only-companion@org": true,
+        },
+      });
+
+      // Default: --plugins-target split -> 3 plugins (analytics shortened <=20, analytics-mcp <=20, skills-only full kebab), 0 claude-kit!
+      const irSplit = buildClaudeMigrationIr({ sourceHome: v2Sb.sourceHome });
+      const stageSplit = path.join(v2Sb.root, "stage-split");
+      const outSplit = emitPluginBundle(irSplit, {
+        stagingDir: stageSplit,
+        writePolicy: { allowRealHomeWrites: false, allowedWriteRoots: [v2Sb.root] },
+      });
+
+      const names = outSplit.emittedPlugins.map((p) => p.name);
+      assert.equal(names.includes("claude-kit"), false, "empty claude-kit must be suppressed");
+      assert.ok(names.includes("super-long-skills-only-companion"), "0-MCP plugin keeps full kebab name");
+      const mcpBundle = irSplit.isolatedPluginBundles.find((b) => b.pluginId.startsWith("super-long-enterprise"));
+      assert.ok(mcpBundle.name.length <= 20, `Expected <=20 chars, got ${mcpBundle.name}`);
+      assert.ok(mcpBundle.mcpName.length <= 20, `Expected <=20 chars, got ${mcpBundle.mcpName}`);
+      assert.ok(mcpBundle.mcpName.endsWith("-mcp"));
+
+      const mf = JSON.parse(
+        fs.readFileSync(path.join(stageSplit, "plugins", mcpBundle.name, "plugin.json"), "utf8"),
+      );
+      assert.equal(mf.displayName, "Enterprise Analytics");
+      assert.equal(mf.version, "1.2.3");
+      assert.equal(mf.license, "Apache-2.0");
+
+      const verifySplit = runThreeGateVerification(stageSplit, {
+        targetHome: path.join(v2Sb.root, "verify-home"),
+      });
+      assert.equal(verifySplit.ok, true, JSON.stringify(verifySplit, null, 2));
+      assert.equal(verifySplit.pluginsChecked, 3);
+
+      // Legacy fallback: --plugins-target merge combines into claude-kit + claude-mcp
+      const irMerge = buildClaudeMigrationIr({
+        sourceHome: v2Sb.sourceHome,
+        pluginsTarget: "merge",
+        skillsTarget: "plugin",
+      });
+      const stageMerge = path.join(v2Sb.root, "stage-merge");
+      const outMerge = emitPluginBundle(irMerge, {
+        stagingDir: stageMerge,
+        writePolicy: { allowRealHomeWrites: false, allowedWriteRoots: [v2Sb.root] },
+      });
+      assert.deepEqual(
+        outMerge.emittedPlugins.map((p) => p.name).sort(),
+        ["claude-kit", "claude-mcp"],
+      );
+    } finally {
+      v2Sb.cleanup();
+    }
+  });
+
+  it("enforces https-only URLs (normalizing git+https://), imports v2 plugin rules in merge mode, and preserves targetPlugin in MIGRATION_SETUP.md", () => {
+    const urlSb = createTestSandbox("https-merge-");
+    try {
+      const pDir = path.join(urlSb.claudeDir, "plugins/cache/org/tls-demo/1.0.0");
+      urlSb.writeJson(path.join(pDir, ".claude-plugin/plugin.json"), {
+        name: "tls-demo",
+        version: "1.0.0",
+        description: "TLS URL test plugin",
+        author: { name: "Acme", url: "http://insecure-author.example" },
+        homepage: "http://insecure-home.example",
+        repository: { type: "git", url: "git+https://github.com/acme/tls-demo.git" },
+      });
+      urlSb.writeFile(path.join(pDir, "CLAUDE.md"), "# Plugin CLAUDE Rule\n");
+      urlSb.writeFile(path.join(pDir, "rules/style.md"), "---\ndescription: Style guide\n---\nBe concise.\n");
+      const synthSec = ["v2", "sec", "tok", "1122334455"].join("_");
+      urlSb.writeJson(path.join(pDir, ".mcp.json"), {
+        mcpServers: {
+          api: {
+            type: "http",
+            url: "https://api.example.com/mcp",
+            headers: { Authorization: ["Bearer", synthSec].join(" ") },
+          },
+        },
+      });
+      urlSb.writeJson(path.join(urlSb.claudeDir, "plugins/installed_plugins.json"), {
+        version: 2,
+        plugins: { "tls-demo@org": [{ scope: "user", version: "1.0.0", installPath: pDir }] },
+      });
+      urlSb.writeJson(path.join(urlSb.claudeDir, "settings.json"), {
+        enabledPlugins: { "tls-demo@org": true },
+      });
+
+      // Split mode + --single-plugin (splitSecretMcps: false): verify https normalization + MIGRATION_SETUP targetPlugin
+      const irSplit = buildClaudeMigrationIr({
+        sourceHome: urlSb.sourceHome,
+        splitSecretMcps: false,
+      });
+      const stageSplit = path.join(urlSb.root, "stage-split");
+      emitPluginBundle(irSplit, {
+        stagingDir: stageSplit,
+        splitSecretMcps: false,
+        writePolicy: { allowRealHomeWrites: false, allowedWriteRoots: [urlSb.root] },
+      });
+      const emittedMf = JSON.parse(
+        fs.readFileSync(path.join(stageSplit, "plugins/tls-demo/plugin.json"), "utf8"),
+      );
+      assert.equal(emittedMf.homepage, undefined, "http:// homepage must be omitted");
+      assert.equal(emittedMf.author.url, undefined, "http:// author.url must be omitted");
+      assert.equal(emittedMf.repository.url, "https://github.com/acme/tls-demo.git");
+
+      const setupMd = fs.readFileSync(path.join(stageSplit, "MIGRATION_SETUP.md"), "utf8");
+      assert.match(setupMd, /\| `tls-demo` \| `api` \|/);
+
+      // Merge mode: v2 plugin CLAUDE.md + rules/style.md MUST be imported into claude-kit/rules/
+      const irMerge = buildClaudeMigrationIr({
+        sourceHome: urlSb.sourceHome,
+        pluginsTarget: "merge",
+      });
+      const stageMerge = path.join(urlSb.root, "stage-merge");
+      emitPluginBundle(irMerge, {
+        stagingDir: stageMerge,
+        writePolicy: { allowRealHomeWrites: false, allowedWriteRoots: [urlSb.root] },
+      });
+      assert.ok(fs.existsSync(path.join(stageMerge, "plugins/claude-kit/rules/AGENTS.md")));
+      assert.ok(fs.existsSync(path.join(stageMerge, "plugins/claude-kit/rules/style.md")));
+
+      // Dual-harness emitter also omits http:// and normalizes git+https://
+      const dhStage = path.join(urlSb.root, "stage-dh");
+      const irDh = buildClaudeMigrationIr({
+        sourceHome: urlSb.sourceHome,
+        projectDir: pDir,
+        noGlobal: true,
+      });
+      emitDualHarnessOverlay(irDh, {
+        stagingDir: dhStage,
+        projectDir: pDir,
+        writePolicy: { allowRealHomeWrites: false, allowedWriteRoots: [urlSb.root] },
+      });
+      const dhMf = JSON.parse(
+        fs.readFileSync(path.join(dhStage, "dual-harness/.antigravity-plugin/plugin.json"), "utf8"),
+      );
+      assert.equal(dhMf.homepage, undefined);
+      assert.equal(dhMf.author.url, undefined);
+      assert.equal(dhMf.repository.url, "https://github.com/acme/tls-demo.git");
+    } finally {
+      urlSb.cleanup();
+    }
+  });
 });

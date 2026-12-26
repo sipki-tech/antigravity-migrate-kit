@@ -1,11 +1,10 @@
-// Stage 7: Pre-write SHA-256 Snapshot, Verified Atomic Apply (Plugin-Bundle & Dual-Harness; Sandbox-First or --live).
-
 import fs from "node:fs";
 import path from "node:path";
 import { KEBAB_RE } from "../constants.mjs";
 import { mergeCliSettingsPermissions } from "../emitters/cli-settings.mjs";
 import {
   assertSafeWritePath,
+  copyRawDirectorySnapshot,
   ensureDirSafe,
   isPathInside,
   readTextUtf8,
@@ -77,6 +76,7 @@ export function applyStagedMigration(
     dualHarness = false,
     dryRun = false,
     skipAgyInstall = false,
+    allowSkillsBudgetOverflow = false,
   } = {},
 ) {
   if (ctx.mode === "unspecified") {
@@ -103,11 +103,9 @@ export function applyStagedMigration(
     ? JSON.parse(readTextUtf8(dualHarnessManifestPath))
     : null;
 
-  // Scope --dual-harness cleanly when both manifests exist (--mode both):
-  // - --dual-harness explicitly scopes apply to the dual-harness overlay only.
-  // - Without --dual-harness, verify & apply whichever manifests are present.
   const applyPlugins = Boolean(stagingManifest) && !dualHarness;
-  const applyDualHarness = Boolean(dhManifest) && (dualHarness || !hasPluginManifest || hasDualHarnessManifest);
+  const applyDualHarness =
+    Boolean(dhManifest) && (dualHarness || !hasPluginManifest || hasDualHarnessManifest);
 
   let verification = null;
   if (applyPlugins) {
@@ -115,6 +113,7 @@ export function applyStagedMigration(
       dualHarness: false,
       targetHome: ctx.targetHome,
       strictWarnings: true,
+      allowSkillsBudgetOverflow,
     });
     if (!verification.ok) {
       return {
@@ -129,6 +128,7 @@ export function applyStagedMigration(
       dualHarness: true,
       targetHome: ctx.targetHome,
       strictWarnings: true,
+      allowSkillsBudgetOverflow,
     });
     if (!dhVerification.ok) {
       return {
@@ -144,10 +144,11 @@ export function applyStagedMigration(
   const snapshotDir = path.join(ctx.backupDir, timestamp);
   const writePolicy = ctx.writePolicy;
   const targetPluginsRoot = path.join(ctx.targetGemini, "config/plugins");
+  const targetSkillsRoot = path.join(ctx.targetGemini, "config/skills");
   const targetCliSettings = path.join(ctx.targetGemini, "antigravity-cli/settings.json");
 
   const receipt = {
-    version: "1",
+    version: "2",
     timestamp,
     mode: ctx.mode,
     targetHome: ctx.targetHome,
@@ -158,11 +159,18 @@ export function applyStagedMigration(
     partialFailure: false,
     rolledBackAt: null,
     plugins: [],
+    skills: [],
     files: [],
     gitExcludes: [],
   };
 
   const plannedPlugins = applyPlugins ? (stagingManifest?.plugins || []).map((p) => p.name) : [];
+  const plannedStandaloneSkills = applyPlugins
+    ? (stagingManifest?.standaloneSkills || []).map((s) => s.name)
+    : [];
+  const plannedWorkspaceSkills = applyPlugins
+    ? (stagingManifest?.workspaceSkills || []).map((s) => s.name)
+    : [];
   const plannedDualHarnessFiles = applyDualHarness ? dhManifest?.emittedFiles || [] : [];
 
   if (dryRun) {
@@ -172,6 +180,8 @@ export function applyStagedMigration(
       mode: ctx.mode,
       targetGemini: ctx.targetGemini,
       plannedPlugins,
+      plannedStandaloneSkills,
+      plannedWorkspaceSkills,
       plannedDualHarnessFiles,
       applyCliSettings: applyCliSettings && Boolean(stagingManifest?.hasCliSettingsPatch),
       applyProjectMemory: applyProjectMemory && Boolean(stagingManifest?.hasProjectMemoryOverlays),
@@ -201,11 +211,74 @@ export function applyStagedMigration(
     return { absFile, snapKey, snapPath: existed ? snapPath : null, existed, preSha, preMode };
   };
 
+  const installSkillEntry = (sk, { dstRoot, snapSubDir, skillScope, effectiveWritePolicy }) => {
+    if (!KEBAB_RE.test(String(sk.name || ""))) {
+      throw new Error(`Invalid skill name in staging manifest: "${sk.name}"`);
+    }
+    const srcSkillDir = path.resolve(absStaging, sk.relDir);
+    if (!isPathInside(srcSkillDir, absStaging)) {
+      throw new Error(`Path traversal rejected in staging manifest skill relDir: "${sk.relDir}"`);
+    }
+    const dstSkillDir = path.join(dstRoot, sk.name);
+    assertSafeWritePath(dstSkillDir, effectiveWritePolicy, { noFollowLeaf: true });
+
+    let existedBefore = false;
+    let priorKind = null;
+    let priorSymlinkTarget = null;
+    let priorSnapshotDir = null;
+    let preTreeHashes = {};
+
+    let lst = null;
+    try {
+      lst = fs.lstatSync(dstSkillDir);
+    } catch (err) {
+      if (err?.code !== "ENOENT") throw err;
+    }
+
+    if (lst) {
+      existedBefore = true;
+      if (lst.isSymbolicLink()) {
+        priorKind = "symlink";
+        priorSymlinkTarget = fs.readlinkSync(dstSkillDir);
+        preTreeHashes = { ".": `symlink:${priorSymlinkTarget}` };
+      } else if (lst.isDirectory()) {
+        priorKind = "dir";
+        preTreeHashes = sha256Tree(dstSkillDir);
+        priorSnapshotDir = path.join(snapshotDir, snapSubDir, sk.name);
+        copyRawDirectorySnapshot(dstSkillDir, priorSnapshotDir, { writePolicy });
+      } else {
+        throw new Error(
+          `Refusing to overwrite non-directory file at skill target: ${dstSkillDir}`,
+        );
+      }
+    }
+
+    ensureDirSafe(dstRoot, effectiveWritePolicy);
+    const tmpDest = `${dstSkillDir}.tmp-${process.pid}`;
+    removePathSafe(tmpDest, effectiveWritePolicy);
+    safeCopyDirectoryMaterialized(srcSkillDir, tmpDest, { writePolicy: effectiveWritePolicy });
+    if (existedBefore) {
+      removePathSafe(dstSkillDir, effectiveWritePolicy);
+    }
+    fs.renameSync(tmpDest, dstSkillDir);
+
+    receipt.skills.push({
+      name: sk.name,
+      scope: skillScope,
+      dstSkillDir,
+      existedBefore,
+      priorKind,
+      priorSymlinkTarget,
+      priorSnapshotDir,
+      preTreeHashes,
+      postTreeHashes: sha256Tree(dstSkillDir),
+    });
+  };
+
   let cliSettingsResult = null;
   let applyError = null;
 
   try {
-    // 1. Install staged plugins (when applying plugin bundle)
     if (applyPlugins && stagingManifest && Array.isArray(stagingManifest.plugins)) {
       for (const p of stagingManifest.plugins) {
         if (!KEBAB_RE.test(String(p.name || ""))) {
@@ -224,7 +297,7 @@ export function applyStagedMigration(
         if (existedBefore) {
           preTreeHashes = sha256Tree(dstPluginDir);
           priorSnapshotDir = path.join(snapshotDir, "plugins", p.name);
-          safeCopyDirectoryMaterialized(dstPluginDir, priorSnapshotDir, { writePolicy });
+          copyRawDirectorySnapshot(dstPluginDir, priorSnapshotDir, { writePolicy });
         }
 
         let installMethod = "atomic-copy";
@@ -266,7 +339,53 @@ export function applyStagedMigration(
       }
     }
 
-    // 2. Apply dual-harness overlay (when applying dual-harness)
+    if (applyPlugins && stagingManifest && Array.isArray(stagingManifest.standaloneSkills)) {
+      for (const sk of stagingManifest.standaloneSkills) {
+        installSkillEntry(sk, {
+          dstRoot: targetSkillsRoot,
+          snapSubDir: "skills",
+          skillScope: "standalone",
+          effectiveWritePolicy: writePolicy,
+        });
+      }
+    }
+
+    if (
+      applyPlugins &&
+      !applyDualHarness &&
+      stagingManifest &&
+      Array.isArray(stagingManifest.workspaceSkills) &&
+      stagingManifest.workspaceSkills.length > 0
+    ) {
+      const targetWsSkillsRoot =
+        ctx.mode === "live"
+          ? stagingManifest.projectDir
+            ? path.join(stagingManifest.projectDir, ".agents/skills")
+            : null
+          : path.join(
+              ctx.projectOverlaysDir || path.join(ctx.targetHome, "project-overlays"),
+              "workspace-skills/.agents/skills",
+            );
+      if (!targetWsSkillsRoot) {
+        throw new Error("Staging manifest has workspaceSkills but no projectDir for --live apply.");
+      }
+      const wsWritePolicy =
+        ctx.mode === "live"
+          ? {
+              allowRealHomeWrites: true,
+              allowedWriteRoots: [stagingManifest.projectDir, ctx.backupDir],
+            }
+          : writePolicy;
+      for (const sk of stagingManifest.workspaceSkills) {
+        installSkillEntry(sk, {
+          dstRoot: targetWsSkillsRoot,
+          snapSubDir: "workspace-skills",
+          skillScope: "workspace",
+          effectiveWritePolicy: wsWritePolicy,
+        });
+      }
+    }
+
     if (applyDualHarness && dhManifest && Array.isArray(dhManifest.emittedFiles) && dhManifest.emittedFiles.length > 0) {
       const overlaySrcRoot = path.join(absStaging, "dual-harness");
       const targetRepoRoot =
@@ -314,7 +433,6 @@ export function applyStagedMigration(
       }
     }
 
-    // 3. Optional CLI settings.json merge
     const cliPatchPath = path.join(absStaging, "cli-settings-patch.json");
     if (applyCliSettings && fs.existsSync(cliPatchPath)) {
       const cliSettingsSnap = snapshotFileIfPresent(targetCliSettings, "cli-settings.json");
@@ -329,7 +447,6 @@ export function applyStagedMigration(
       }
     }
 
-    // 4. Optional per-project memory overlays
     const overlaysManifestPath = path.join(absStaging, "project-memory-overlays.json");
     if (applyProjectMemory && fs.existsSync(overlaysManifestPath)) {
       const overlays = JSON.parse(readTextUtf8(overlaysManifestPath));
@@ -374,9 +491,11 @@ export function applyStagedMigration(
     receipt.partialFailure = true;
     receipt.error = err.message;
   } finally {
-    // Persist receipt & advance latest.json ONLY when at least one mutation occurred (avoid shadowing prior snapshot on early validation failure!).
     const mutated =
-      receipt.plugins.length > 0 || receipt.files.length > 0 || receipt.gitExcludes.length > 0;
+      receipt.plugins.length > 0 ||
+      receipt.skills.length > 0 ||
+      receipt.files.length > 0 ||
+      receipt.gitExcludes.length > 0;
     if (mutated) {
       const receiptPath = path.join(snapshotDir, "migration-manifest.json");
       writeJsonAtomic(receiptPath, receipt, { mode: 0o600, writePolicy });
@@ -405,6 +524,13 @@ export function applyStagedMigration(
       name: p.name,
       installMethod: p.installMethod,
       fileCount: Object.keys(p.postTreeHashes).length,
+    })),
+    installedSkills: receipt.skills.map((s) => ({
+      name: s.name,
+      scope: s.scope,
+      dstSkillDir: s.dstSkillDir,
+      existedBefore: s.existedBefore,
+      fileCount: Object.keys(s.postTreeHashes).length,
     })),
     dualHarnessFilesApplied: plannedDualHarnessFiles.length,
     cliSettingsResult,

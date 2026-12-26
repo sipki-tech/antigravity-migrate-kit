@@ -8,11 +8,13 @@ import {
   CLAUDE_TOOL_MAP,
   NATIVE_AGENT_TOOLS,
   RESERVED_AGENT_NAMES,
+  STALE_CLAUDE_SKILL_PATH_RE,
 } from "../../constants.mjs";
 import { readTextUtf8, slugifyKebab, statFollowingSymlink } from "../../fs-safe.mjs";
 import { composeMarkdown, splitFrontmatter } from "../../parsers/frontmatter.mjs";
 import { detectSemanticPortSignals } from "../../parsers/markdown.mjs";
 import { assertPathNotHardBlocked } from "../../security/allowlist.mjs";
+import { rewriteClaudePathVars } from "./skills.mjs";
 
 const CLAUDE_OMITTED_TOOLS_SAFE_DEFAULT = [
   "read_file",
@@ -116,6 +118,11 @@ export function convertSingleAgent({
   data,
   body,
   sonnetTier = "inherit",
+  skillRouteMap = null,
+  skillRenameMap = {},
+  skillsTarget = "standalone",
+  pluginName = null,
+  sourceHome = null,
 }) {
   const notes = [];
   const findings = [];
@@ -336,7 +343,10 @@ export function convertSingleAgent({
 
   const skillsList = parseToolSpecList(data.skills);
   if (skillsList && skillsList.length > 0) {
-    fm.preloadSkills = skillsList.map((s) => slugifyKebab(s));
+    fm.preloadSkills = skillsList.map((s) => {
+      const kebab = slugifyKebab(s);
+      return (skillRenameMap && skillRenameMap[kebab]) || kebab;
+    });
     findings.push("SKILLS_TO_PRELOAD_SKILLS");
   }
 
@@ -344,7 +354,16 @@ export function convertSingleAgent({
     fm.inheritCustomizations = false;
   }
 
-  let finalBody = String(body || "").trim();
+  const rewrittenBody = rewriteClaudePathVars(body || "", {
+    isAgentBody: true,
+    skillRouteMap,
+    sourceHome,
+    defaultLocation:
+      scope === "project" ? "project" : skillsTarget === "plugin" ? "plugin" : "standalone",
+    defaultPluginName: pluginName,
+  });
+
+  let finalBody = rewrittenBody.trim();
   if (notes.length > 0) {
     const constraintBlock = [
       "## Migrated Runtime Constraints (Antigravity agy 1.6.x)",
@@ -354,7 +373,10 @@ export function convertSingleAgent({
     finalBody = finalBody ? `${finalBody}\n\n${constraintBlock}` : constraintBlock;
   }
 
-  const semanticSignals = detectSemanticPortSignals(body || "");
+  const semanticSignals = detectSemanticPortSignals(rewrittenBody);
+  if (STALE_CLAUDE_SKILL_PATH_RE.test(rewrittenBody)) {
+    semanticSignals.push("stale-claude-skill-path");
+  }
 
   return {
     scope,
@@ -371,15 +393,33 @@ export function convertSingleAgent({
 
 export function convertClaudeAgents(
   discovery,
-  { sonnetTier = "inherit", synthesizedFromSkills = [], extraAgentDirs = [] } = {},
+  {
+    sonnetTier = "inherit",
+    synthesizedFromSkills = [],
+    extraAgentDirs = [],
+    skillRouteMap = null,
+    projectSkillRouteMap = null,
+    skillRenameMap = {},
+    skillsTarget = "standalone",
+    pluginName = null,
+    sourceHome = null,
+  } = {},
 ) {
   const agents = [];
   const warnings = [];
   const aiQueue = [];
   const seen = new Set();
 
+  const globalMap = skillRouteMap instanceof Map ? skillRouteMap : new Map();
+  const projectMergedMap = new Map([
+    ...globalMap,
+    ...(projectSkillRouteMap instanceof Map ? projectSkillRouteMap : []),
+  ]);
+  const effectiveSourceHome = sourceHome || discovery.sourceHome || null;
+
   const processDir = (dir, scope) => {
     if (!dir || !fs.existsSync(dir)) return;
+    const routeMapForScope = scope === "project" ? projectMergedMap : globalMap;
     for (const file of walkAgentFiles(dir)) {
       assertPathNotHardBlocked(file.full);
       const raw = readTextUtf8(file.full);
@@ -392,6 +432,11 @@ export function convertClaudeAgents(
         data: parsed.data,
         body: parsed.body,
         sonnetTier,
+        skillRouteMap: routeMapForScope,
+        skillRenameMap,
+        skillsTarget,
+        pluginName,
+        sourceHome: effectiveSourceHome,
       });
 
       const key = `${scope}:${converted.name}`;
@@ -434,6 +479,7 @@ export function convertClaudeAgents(
     const key = `${syn.scope}:${syn.name}`;
     if (seen.has(key)) continue;
     seen.add(key);
+    const routeMapForScope = syn.scope === "project" ? projectMergedMap : globalMap;
     const converted = convertSingleAgent({
       scope: syn.scope,
       sourcePath: syn.sourcePath,
@@ -448,6 +494,11 @@ export function convertClaudeAgents(
       },
       body: `Execute the delegated workflow from skill \`${syn.fromSkill}\` within the declared tool boundaries and return structured results via \`send_message\`.`,
       sonnetTier,
+      skillRouteMap: routeMapForScope,
+      skillRenameMap,
+      skillsTarget,
+      pluginName,
+      sourceHome: effectiveSourceHome,
     });
     agents.push(converted);
   }

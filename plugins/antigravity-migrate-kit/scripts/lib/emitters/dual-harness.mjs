@@ -19,6 +19,7 @@ import {
   writeTextAtomic,
 } from "../fs-safe.mjs";
 import { parseJsonc } from "../parsers/jsonc.mjs";
+import { rewriteAuxiliarySkillDocs } from "../sources/claude/skills.mjs";
 import {
   buildFailOpenIoHelperSource,
   buildPermissionGuardScriptSource,
@@ -78,6 +79,35 @@ export function emitDualHarnessOverlay(ir, { stagingDir, projectDir, writePolicy
       .replace(/^Antigravity\s+/i, "")
       .trim();
 
+    const normalizeHttpsUrl = (val) => {
+      if (typeof val !== "string") return null;
+      const trimmed = val.trim().replace(/^git\+https:\/\//i, "https://");
+      return /^https:\/\//i.test(trimmed) ? trimmed : null;
+    };
+
+    const safeHomepage = normalizeHttpsUrl(raw.homepage);
+    let safeRepository = null;
+    if (typeof raw.repository === "string") {
+      safeRepository = normalizeHttpsUrl(raw.repository);
+    } else if (raw.repository && typeof raw.repository === "object") {
+      const safeRepoUrl = normalizeHttpsUrl(raw.repository.url);
+      if (safeRepoUrl) {
+        safeRepository = {
+          type: typeof raw.repository.type === "string" ? raw.repository.type : "git",
+          url: safeRepoUrl,
+        };
+      }
+    }
+
+    let safeAuthor = null;
+    if (typeof raw.author === "string" && raw.author.trim()) {
+      safeAuthor = raw.author.trim();
+    } else if (raw.author && typeof raw.author === "object" && typeof raw.author.name === "string" && raw.author.name.trim()) {
+      safeAuthor = { name: raw.author.name.trim() };
+      const safeAuthorUrl = normalizeHttpsUrl(raw.author.url);
+      if (safeAuthorUrl) safeAuthor.url = safeAuthorUrl;
+    }
+
     writeRelJson(".antigravity-plugin/plugin.json", {
       name,
       displayName: displayName || name,
@@ -86,9 +116,10 @@ export function emitDualHarnessOverlay(ir, { stagingDir, projectDir, writePolicy
         raw.description || `Dual-harness Antigravity manifest for ${name}.`,
       ).slice(0, 200),
       logo: "assets/antigravity-logo.svg",
+      ...(safeAuthor ? { author: safeAuthor } : {}),
       ...(raw.license ? { license: raw.license } : {}),
-      ...(raw.homepage ? { homepage: raw.homepage } : {}),
-      ...(raw.repository ? { repository: raw.repository } : {}),
+      ...(safeHomepage ? { homepage: safeHomepage } : {}),
+      ...(safeRepository ? { repository: safeRepository } : {}),
     });
     writeRel(
       "assets/antigravity-logo.svg",
@@ -130,7 +161,9 @@ export function emitDualHarnessOverlay(ir, { stagingDir, projectDir, writePolicy
         skipRelativePaths: new Set(["SKILL.md"]),
         skipDotEntries: true,
       });
-      // Record all materialized support files in emittedFiles so apply transfers them too!
+      if (typeof sk.rewriteAuxiliaryText === "function") {
+        rewriteAuxiliarySkillDocs(dstDir, sk.rewriteAuxiliaryText, writePolicy);
+      }
       const collectCopied = (dir, relBase) => {
         for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
           const full = path.join(dir, ent.name);

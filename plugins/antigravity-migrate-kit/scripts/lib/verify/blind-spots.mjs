@@ -1,9 +1,7 @@
-// Gate 2: Static blind-spot linter catching EVERY known agy 1.5.17–1.5.18 trap
-// that `agy plugin validate --strict` does NOT catch (works on both plugin roots and `.agents/` workspace dirs).
-
 import fs from "node:fs";
 import path from "node:path";
 import {
+  ALLOWED_AUTH_PROVIDER_KEYS,
   ALLOWED_MANIFEST_KEYS,
   FORBIDDEN_AGENT_TOOLS,
   GROUPED_HOOK_EVENTS,
@@ -14,15 +12,25 @@ import {
   NATIVE_AGENT_TOOLS,
   RESERVED_AGENT_NAMES,
   SEMVER_RE,
+  STALE_CLAUDE_SKILL_PATH_RE,
   VALID_AUTH_DELIVERIES,
   VALID_AUTH_TYPES,
   VALID_EXEC_POLICIES,
   VALID_MODEL_TIERS,
   VALID_RULE_TRIGGERS,
 } from "../constants.mjs";
-import { estimateTokens, hasUtf8Bom, readTextUtf8 } from "../fs-safe.mjs";
+import {
+  estimateTokens,
+  hasUtf8Bom,
+  measureSkillCatalogEntryBytes,
+  readTextUtf8,
+} from "../fs-safe.mjs";
 import { splitFrontmatter } from "../parsers/frontmatter.mjs";
 import { parseJsonc, parseStrictJson } from "../parsers/jsonc.mjs";
+import { annotateCodeFences } from "../parsers/markdown.mjs";
+
+const NEGATIVE_GREP_SEARCH_DISCLAIMER_RE =
+  /\b(?:never|no|not|without|avoid|forbid\w*|don't|do\s+not|replaces?|instead\s+of)\b/i;
 
 const FORBIDDEN_MANIFEST_KEYS = new Set([
   "hooks",
@@ -37,7 +45,7 @@ const FORBIDDEN_MANIFEST_KEYS = new Set([
 
 const ALLOWED_TOP_DOT_DIRS = new Set([".antigravity-plugin", ".gemini-plugin"]);
 
-function walkAllEntries(rootDir) {
+function walkAllEntries(rootDir, { allowTopPluginDotDirs = true } = {}) {
   const symlinks = [];
   const bomFiles = [];
   const excludedBundleEntries = [];
@@ -52,7 +60,8 @@ function walkAllEntries(rootDir) {
         continue;
       }
       if (entry.name === ".DS_Store") continue;
-      const isAllowedTopDot = !relBase && ALLOWED_TOP_DOT_DIRS.has(entry.name);
+      const isAllowedTopDot =
+        allowTopPluginDotDirs && !relBase && ALLOWED_TOP_DOT_DIRS.has(entry.name);
       if (!isAllowedTopDot && (entry.name.startsWith(".") || entry.name === "__pycache__")) {
         excludedBundleEntries.push(rel);
       }
@@ -84,9 +93,263 @@ function locateManifest(pluginDir) {
   return candidates.filter((p) => fs.existsSync(p));
 }
 
+function scanAuxiliaryDocsForStaleClaudePaths(skillDir, relPrefix, pushWarn) {
+  const walk = (dir, relBase) => {
+    const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    );
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+      const lst = fs.lstatSync(full);
+      if (lst.isSymbolicLink()) continue;
+      if (lst.isDirectory()) {
+        walk(full, rel);
+      } else if (lst.isFile()) {
+        if (rel === "SKILL.md") continue;
+        const ext = path.extname(entry.name).toLowerCase();
+        if (ext !== ".md" && ext !== ".txt") continue;
+        const raw = readTextUtf8(full);
+        if (STALE_CLAUDE_SKILL_PATH_RE.test(raw)) {
+          pushWarn(
+            relPrefix ? `${relPrefix}/${rel}` : rel,
+            "SKILL_STALE_CLAUDE_PATH",
+            `Stale Claude skill path reference found in "${rel}"; rewrite to Antigravity destination path.`,
+          );
+        }
+      }
+    }
+  };
+  walk(skillDir, "");
+}
+
+function lintSkillsDirectory(
+  skillsDir,
+  {
+    relPrefix = "skills",
+    pushErr,
+    pushWarn,
+    skillProvenanceMap = null,
+    hasStagingManifest = false,
+    catalogTargetBasePath = null,
+  },
+) {
+  const stats = {
+    totalSkills: 0,
+    activeSkills: 0,
+    slashOnlySkills: 0,
+    activeCatalogBytes: 0,
+    emittedMassDmiWarning: false,
+  };
+
+  if (!skillsDir || !fs.existsSync(skillsDir)) return stats;
+
+  const entries = fs.readdirSync(skillsDir, { withFileTypes: true }).sort((a, b) =>
+    a.name.localeCompare(b.name),
+  );
+
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+    const skillFolder = path.join(skillsDir, entry.name);
+    const skillMd = path.join(skillFolder, "SKILL.md");
+    const relFolder = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+    const rel = `${relFolder}/SKILL.md`;
+
+    if (!fs.existsSync(skillMd)) {
+      pushErr(rel, "SKILL_MISSING_MD", `Skill folder "${entry.name}" missing SKILL.md.`);
+      continue;
+    }
+
+    const raw = readTextUtf8(skillMd);
+    const parsed = splitFrontmatter(raw);
+    if (!parsed.hasFrontmatter) {
+      pushErr(rel, "SKILL_NO_FRONTMATTER", `${rel} missing YAML frontmatter.`);
+      continue;
+    }
+    if (!parsed.data.name || !KEBAB_RE.test(String(parsed.data.name))) {
+      pushErr(rel, "SKILL_INVALID_NAME", `Invalid skill name "${parsed.data.name}" in ${rel}.`);
+    } else if (parsed.data.name !== entry.name) {
+      pushErr(
+        rel,
+        "SKILL_NAME_MISMATCH",
+        `Skill name "${parsed.data.name}" does not match folder "${entry.name}".`,
+      );
+    }
+    if (!parsed.data.description || !String(parsed.data.description).trim()) {
+      pushErr(rel, "SKILL_MISSING_DESCRIPTION", `Skill "${entry.name}" missing description.`);
+    }
+
+    const bodyBytes = Buffer.byteLength(parsed.body, "utf8");
+    if (bodyBytes > LIMITS.MAX_FILE_BYTES) {
+      pushErr(
+        rel,
+        "SKILL_EXCEEDS_24KB",
+        `Skill "${entry.name}" body (${bodyBytes} B) exceeds 24,000 B silent truncation cap.`,
+      );
+    } else if (bodyBytes > LIMITS.WARN_BODY_BYTES) {
+      pushWarn(
+        rel,
+        "SKILL_NEAR_24KB",
+        `Skill "${entry.name}" body (${bodyBytes} B) exceeds 20,000 B warning threshold.`,
+      );
+    }
+
+    if (entry.name !== "migrated-memory") {
+      if (STALE_CLAUDE_SKILL_PATH_RE.test(parsed.body)) {
+        pushWarn(
+          rel,
+          "SKILL_STALE_CLAUDE_PATH",
+          `Skill "${entry.name}" still references a Claude skill path (~/.claude/skills/, \${CLAUDE_SKILL_DIR}, or \${CLAUDE_PLUGIN_ROOT}).`,
+        );
+      }
+      scanAuxiliaryDocsForStaleClaudePaths(skillFolder, relFolder, pushWarn);
+      const hasPositiveGrepSearch = annotateCodeFences(parsed.body).some(
+        ({ line, inFence }) =>
+          !inFence &&
+          /\bgrep_search\b/.test(line) &&
+          !NEGATIVE_GREP_SEARCH_DISCLAIMER_RE.test(line),
+      );
+      if (hasPositiveGrepSearch) {
+        pushWarn(
+          rel,
+          "SKILL_FORBIDDEN_GREP_SEARCH_PROSE",
+          `Skill "${entry.name}" instructs using grep_search (silently dropped in agy 1.5.17+); use run_command with rg/fd instead.`,
+        );
+      }
+    }
+
+    const isDmi = parsed.data["disable-model-invocation"] === true;
+    stats.totalSkills += 1;
+    if (isDmi) {
+      stats.slashOnlySkills += 1;
+    } else {
+      stats.activeSkills += 1;
+      const skillName = String(parsed.data.name || entry.name);
+      const projectedPath = catalogTargetBasePath
+        ? path.join(catalogTargetBasePath, entry.name, "SKILL.md")
+        : skillMd;
+      stats.activeCatalogBytes += measureSkillCatalogEntryBytes(
+        skillName,
+        projectedPath,
+        parsed.data.description || "",
+      );
+    }
+
+    const prov =
+      skillProvenanceMap instanceof Map ? skillProvenanceMap.get(path.resolve(skillMd)) : null;
+    if (
+      prov &&
+      prov.kind === "skill" &&
+      !prov.sourceHadDisableModelInvocation &&
+      !prov.explicitSlashOnly &&
+      isDmi
+    ) {
+      pushErr(
+        rel,
+        "UNEXPECTED_DISABLE_MODEL_INVOCATION",
+        `Skill "${entry.name}" was converted from a model-invocable Claude skill without --slash-only-skills, yet sets disable-model-invocation: true.`,
+      );
+    }
+  }
+
+  if (
+    !hasStagingManifest &&
+    stats.totalSkills > 0 &&
+    stats.slashOnlySkills >= LIMITS.MASS_DISABLE_MODEL_MIN_COUNT &&
+    stats.slashOnlySkills / stats.totalSkills >= LIMITS.MASS_DISABLE_MODEL_RATIO
+  ) {
+    stats.emittedMassDmiWarning = true;
+    pushWarn(
+      relPrefix || "skills/",
+      "MASS_DISABLE_MODEL_INVOCATION",
+      `${stats.slashOnlySkills}/${stats.totalSkills} skills set disable-model-invocation: true (>= ${LIMITS.MASS_DISABLE_MODEL_MIN_COUNT} and >= ${Math.round(LIMITS.MASS_DISABLE_MODEL_RATIO * 100)}%); verify model auto-triggering was not stripped to bypass the 40 KB catalog cap.`,
+    );
+  }
+
+  return stats;
+}
+
+export function lintStandaloneSkillsRoot(
+  skillsRootDir,
+  {
+    skillProvenanceMap = null,
+    hasStagingManifest = false,
+    catalogTargetBasePath = null,
+  } = {},
+) {
+  const errors = [];
+  const warnings = [];
+  const pushErr = (file, code, message) => errors.push({ severity: "error", file, code, message });
+  const pushWarn = (file, code, message) =>
+    warnings.push({ severity: "warning", file, code, message });
+
+  if (!fs.existsSync(skillsRootDir)) {
+    pushErr(skillsRootDir, "MISSING_DIR", "Target skills directory does not exist.");
+    return {
+      ok: false,
+      errors,
+      warnings,
+      skillStats: {
+        totalSkills: 0,
+        activeSkills: 0,
+        slashOnlySkills: 0,
+        activeCatalogBytes: 0,
+        emittedMassDmiWarning: false,
+      },
+    };
+  }
+
+  const { symlinks, bomFiles, excludedBundleEntries } = walkAllEntries(skillsRootDir, {
+    allowTopPluginDotDirs: false,
+  });
+  for (const s of symlinks) {
+    pushErr(
+      s.file,
+      "SYMLINK_FORBIDDEN",
+      `Symlink inside skills root (${s.file} -> ${s.target}) breaks agy 1.5.x–1.6.x (#1275/#1462/#1554/#1831).`,
+    );
+  }
+  for (const b of bomFiles) {
+    pushErr(
+      b,
+      "UTF8_BOM_FORBIDDEN",
+      `UTF-8 BOM detected in ${b} (can cause silent empty skill load).`,
+    );
+  }
+  for (const ex of excludedBundleEntries) {
+    pushWarn(
+      ex,
+      "BUNDLE_EXCLUDED_DOT_OR_PYCACHE",
+      `${ex} starts with "." or contains __pycache__ and should be excluded from migrated skills.`,
+    );
+  }
+
+  const skillStats = lintSkillsDirectory(skillsRootDir, {
+    relPrefix: "",
+    pushErr,
+    pushWarn,
+    skillProvenanceMap,
+    hasStagingManifest,
+    catalogTargetBasePath,
+  });
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    warnings,
+    skillStats,
+  };
+}
+
 export function lintPluginBlindSpots(
   pluginDir,
-  { dualHarness = false, isWorkspaceAgentsDir = false } = {},
+  {
+    dualHarness = false,
+    isWorkspaceAgentsDir = false,
+    skillProvenanceMap = null,
+    hasStagingManifest = false,
+    catalogTargetBasePath = null,
+  } = {},
 ) {
   const errors = [];
   const warnings = [];
@@ -96,10 +359,20 @@ export function lintPluginBlindSpots(
 
   if (!fs.existsSync(pluginDir)) {
     pushErr(pluginDir, "MISSING_DIR", "Target directory does not exist.");
-    return { ok: false, errors, warnings };
+    return {
+      ok: false,
+      errors,
+      warnings,
+      skillStats: {
+        totalSkills: 0,
+        activeSkills: 0,
+        slashOnlySkills: 0,
+        activeCatalogBytes: 0,
+        emittedMassDmiWarning: false,
+      },
+    };
   }
 
-  // 1. Symlinks, UTF-8 BOM, and dot/__pycache__ Marketplace drop scan
   const { symlinks, bomFiles, excludedBundleEntries } = walkAllEntries(pluginDir);
   for (const s of symlinks) {
     pushErr(
@@ -121,7 +394,6 @@ export function lintPluginBlindSpots(
     }
   }
 
-  // 2. Dead plugin directories (commands/, workflows/)
   if (!dualHarness && !isWorkspaceAgentsDir) {
     for (const deadDir of ["commands", "workflows"]) {
       if (fs.existsSync(path.join(pluginDir, deadDir))) {
@@ -130,7 +402,6 @@ export function lintPluginBlindSpots(
     }
   }
 
-  // 3. Strict plugin.json manifest validation (for plugins, not workspace .agents/ dirs)
   let detectedPluginName = path.basename(pluginDir);
   if (!isWorkspaceAgentsDir) {
     const manifests = locateManifest(pluginDir);
@@ -178,7 +449,6 @@ export function lintPluginBlindSpots(
     }
   }
 
-  // 4. Agents validation
   const agentsDir = path.join(pluginDir, "agents");
   if (fs.existsSync(agentsDir)) {
     for (const entry of fs.readdirSync(agentsDir, { withFileTypes: true })) {
@@ -240,10 +510,31 @@ export function lintPluginBlindSpots(
           pushErr(relPath, "AGENT_INVALID_MCPSERVERS", "Agent mcpServers must be a YAML list of objects ([]object).");
         }
       }
+      if (d.contextProviders !== undefined) {
+        if (!Array.isArray(d.contextProviders)) {
+          pushErr(
+            relPath,
+            "AGENT_INVALID_CONTEXT_PROVIDERS",
+            "Agent contextProviders must be a YAML list.",
+          );
+        } else if (d.mainAgent === false) {
+          pushWarn(
+            relPath,
+            "AGENT_CONTEXT_PROVIDERS_ROOT_ONLY",
+            `contextProviders in ${relPath} only runs on root/main agents (mainAgent: true); ignored when mainAgent: false.`,
+          );
+        }
+      }
+      if (STALE_CLAUDE_SKILL_PATH_RE.test(parsed.body)) {
+        pushWarn(
+          relPath,
+          "AGENT_STALE_CLAUDE_PATH",
+          `Agent "${d.name || relPath}" still references a Claude skill path (~/.claude/skills/, \${CLAUDE_SKILL_DIR}, or \${CLAUDE_PLUGIN_ROOT}).`,
+        );
+      }
     }
   }
 
-  // 5. Rules validation
   const rulesDir = path.join(pluginDir, "rules");
   let alwaysOnTokens = 0;
   if (fs.existsSync(rulesDir)) {
@@ -298,40 +589,16 @@ export function lintPluginBlindSpots(
     pushWarn("rules/", "RULES_BUDGET_HIGH", `Aggregate always_on rules (${alwaysOnTokens} tokens) exceed safe threshold ${LIMITS.SAFE_ALWAYS_ON_TOKENS}.`);
   }
 
-  // 6. Skills validation
   const skillsDir = path.join(pluginDir, "skills");
-  if (fs.existsSync(skillsDir)) {
-    for (const entry of fs.readdirSync(skillsDir, { withFileTypes: true })) {
-      if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
-      const skillMd = path.join(skillsDir, entry.name, "SKILL.md");
-      const rel = `skills/${entry.name}/SKILL.md`;
-      if (!fs.existsSync(skillMd)) {
-        pushErr(rel, "SKILL_MISSING_MD", `Skill folder "${entry.name}" missing SKILL.md.`);
-        continue;
-      }
-      const parsed = splitFrontmatter(readTextUtf8(skillMd));
-      if (!parsed.hasFrontmatter) {
-        pushErr(rel, "SKILL_NO_FRONTMATTER", `${rel} missing YAML frontmatter.`);
-        continue;
-      }
-      if (!parsed.data.name || !KEBAB_RE.test(String(parsed.data.name))) {
-        pushErr(rel, "SKILL_INVALID_NAME", `Invalid skill name "${parsed.data.name}" in ${rel}.`);
-      } else if (parsed.data.name !== entry.name) {
-        pushErr(rel, "SKILL_NAME_MISMATCH", `Skill name "${parsed.data.name}" does not match folder "${entry.name}".`);
-      }
-      if (!parsed.data.description || !String(parsed.data.description).trim()) {
-        pushErr(rel, "SKILL_MISSING_DESCRIPTION", `Skill "${entry.name}" missing description.`);
-      }
-      const bodyBytes = Buffer.byteLength(parsed.body, "utf8");
-      if (bodyBytes > LIMITS.MAX_FILE_BYTES) {
-        pushErr(rel, "SKILL_EXCEEDS_24KB", `Skill "${entry.name}" body (${bodyBytes} B) exceeds 24,000 B silent truncation cap.`);
-      } else if (bodyBytes > LIMITS.WARN_BODY_BYTES) {
-        pushWarn(rel, "SKILL_NEAR_24KB", `Skill "${entry.name}" body (${bodyBytes} B) exceeds 20,000 B warning threshold.`);
-      }
-    }
-  }
+  const skillStats = lintSkillsDirectory(skillsDir, {
+    relPrefix: "skills",
+    pushErr,
+    pushWarn,
+    skillProvenanceMap,
+    hasStagingManifest,
+    catalogTargetBasePath,
+  });
 
-  // 7. Hooks validation (strict JSON, named groups, matcher regex, .mjs/.js/.sh/.py script audit, missing script check)
   const hooksPath = path.join(pluginDir, "hooks.json");
   if (fs.existsSync(hooksPath)) {
     try {
@@ -423,7 +690,6 @@ export function lintPluginBlindSpots(
     }
   }
 
-  // 8. MCP validation
   const mcpPath = path.join(pluginDir, "mcp_config.json");
   if (fs.existsSync(mcpPath)) {
     try {
@@ -512,42 +778,78 @@ export function lintPluginBlindSpots(
     }
   }
 
-  // 9. auth.json validation
   const authPath = path.join(pluginDir, "auth.json");
   if (fs.existsSync(authPath)) {
     try {
       const auth = parseStrictJson(fs.readFileSync(authPath, "utf8"), "auth.json");
-      const providers = auth?.providers;
-      if (!providers || typeof providers !== "object") {
-        pushErr("auth.json", "AUTH_MISSING_PROVIDERS", "auth.json must declare a top-level providers object.");
+      if (!auth || typeof auth !== "object" || Array.isArray(auth)) {
+        pushErr("auth.json", "INVALID_AUTH_JSON", "auth.json must be a JSON object.");
       } else {
-        for (const [pid, pcfg] of Object.entries(providers)) {
-          if (!pcfg || typeof pcfg !== "object") continue;
-          if (!VALID_AUTH_TYPES.has(pcfg.type)) {
-            pushErr("auth.json", "AUTH_INVALID_TYPE", `auth.json provider "${pid}" has invalid type "${pcfg.type}".`);
+        for (const rootKey of Object.keys(auth)) {
+          if (rootKey !== "providers") {
+            pushErr(
+              "auth.json",
+              "AUTH_UNKNOWN_KEY",
+              `Unknown top-level field "${rootKey}" in auth.json (agy 1.6.4 rejects the whole file on unknown keys).`,
+            );
           }
-          if (pcfg.delivery && !VALID_AUTH_DELIVERIES.has(pcfg.delivery)) {
-            pushErr("auth.json", "AUTH_INVALID_DELIVERY", `auth.json provider "${pid}" has invalid delivery "${pcfg.delivery}".`);
-          }
-          if (pcfg.additionalAllowedUnauthenticatedHTTPHosts !== undefined) {
-            const hosts = pcfg.additionalAllowedUnauthenticatedHTTPHosts;
-            if (!Array.isArray(hosts) || hosts.some((h) => typeof h !== "string" || !h.trim())) {
-              pushErr(
-                "auth.json",
-                "AUTH_INVALID_UNAUTH_HOSTS",
-                `auth.json provider "${pid}" additionalAllowedUnauthenticatedHTTPHosts must be a non-empty string[].`,
-              );
-            }
-          }
-          if (pcfg.type === "oauth2" && pcfg.oauth2 && typeof pcfg.oauth2 === "object") {
-            for (const urlField of ["authorizeUrl", "tokenUrl"]) {
-              const rawUrl = pcfg.oauth2[urlField];
-              if (typeof rawUrl === "string" && rawUrl.trim() && !/^https:\/\//i.test(rawUrl.trim())) {
+        }
+        const providers = auth.providers;
+        if (!providers || typeof providers !== "object" || Array.isArray(providers) || Object.keys(providers).length === 0) {
+          pushErr("auth.json", "AUTH_MISSING_PROVIDERS", "auth.json must declare a non-empty top-level providers object.");
+        } else {
+          for (const [pid, pcfg] of Object.entries(providers)) {
+            if (!pcfg || typeof pcfg !== "object" || Array.isArray(pcfg)) continue;
+            for (const pk of Object.keys(pcfg)) {
+              if (!ALLOWED_AUTH_PROVIDER_KEYS.has(pk)) {
                 pushErr(
                   "auth.json",
-                  "AUTH_INSECURE_OAUTH_URL",
-                  `auth.json provider "${pid}" oauth2.${urlField} must use https://.`,
+                  "AUTH_UNKNOWN_PROVIDER_KEY",
+                  `auth.json provider "${pid}" has unknown field "${pk}" (agy 1.6.4 rejects the whole file).`,
                 );
+              }
+            }
+            if (!VALID_AUTH_TYPES.has(pcfg.type)) {
+              pushErr(
+                "auth.json",
+                "AUTH_INVALID_TYPE",
+                `auth.json provider "${pid}" has invalid type "${pcfg.type}" (must be "oauth2" or "api_key").`,
+              );
+            }
+            if (pcfg.delivery !== undefined && !VALID_AUTH_DELIVERIES.has(String(pcfg.delivery))) {
+              pushErr(
+                "auth.json",
+                "AUTH_INVALID_DELIVERY",
+                `auth.json provider "${pid}" has invalid delivery "${pcfg.delivery}" (must be "" or "env").`,
+              );
+            }
+            if (pcfg.optional === true && pcfg.type !== "api_key") {
+              pushErr(
+                "auth.json",
+                "AUTH_OPTIONAL_ONLY_API_KEY",
+                `auth.json provider "${pid}" sets optional: true, which is only valid for type "api_key".`,
+              );
+            }
+            if (pcfg.additionalAllowedUnauthenticatedHTTPHosts !== undefined) {
+              const hosts = pcfg.additionalAllowedUnauthenticatedHTTPHosts;
+              if (!Array.isArray(hosts) || hosts.some((h) => typeof h !== "string" || !h.trim())) {
+                pushErr(
+                  "auth.json",
+                  "AUTH_INVALID_UNAUTH_HOSTS",
+                  `auth.json provider "${pid}" additionalAllowedUnauthenticatedHTTPHosts must be a non-empty string[].`,
+                );
+              }
+            }
+            if (pcfg.type === "oauth2" && pcfg.oauth2 && typeof pcfg.oauth2 === "object") {
+              for (const urlField of ["authorizeUrl", "tokenUrl"]) {
+                const rawUrl = pcfg.oauth2[urlField];
+                if (typeof rawUrl === "string" && rawUrl.trim() && !/^https:\/\//i.test(rawUrl.trim())) {
+                  pushErr(
+                    "auth.json",
+                    "AUTH_INSECURE_OAUTH_URL",
+                    `auth.json provider "${pid}" oauth2.${urlField} must use https://.`,
+                  );
+                }
               }
             }
           }
@@ -558,7 +860,6 @@ export function lintPluginBlindSpots(
     }
   }
 
-  // 10. themes/*.json validation (agy 1.6.0+)
   const themesDir = path.join(pluginDir, "themes");
   if (!isWorkspaceAgentsDir && fs.existsSync(themesDir) && fs.statSync(themesDir).isDirectory()) {
     const themeEntries = fs.readdirSync(themesDir, { withFileTypes: true });
@@ -599,5 +900,6 @@ export function lintPluginBlindSpots(
     ok: errors.length === 0,
     errors,
     warnings,
+    skillStats,
   };
 }

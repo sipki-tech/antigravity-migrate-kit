@@ -108,10 +108,14 @@ function resolveWithExistingAncestor(targetPath) {
   }
 }
 
+function isResolvedPathInside(resolvedPath, root) {
+  const r = resolveWithExistingAncestor(root);
+  return resolvedPath === r || resolvedPath.startsWith(r + path.sep);
+}
+
 export function isPathInside(candidate, root) {
   const c = resolveWithExistingAncestor(candidate);
-  const r = resolveWithExistingAncestor(root);
-  return c === r || c.startsWith(r + path.sep);
+  return isResolvedPathInside(c, root);
 }
 
 /**
@@ -119,15 +123,18 @@ export function isPathInside(candidate, root) {
  * impossible during tests or sandbox runs.
  * Note: `allowedWriteRoots: []` explicitly means DENY ALL writes; `null`/`undefined` means unrestricted.
  */
-export function assertSafeWritePath(targetPath, writePolicy = {}) {
+export function assertSafeWritePath(targetPath, writePolicy = {}, { noFollowLeaf = false } = {}) {
   const realHome = getRealUserHome();
   const realClaude = path.join(realHome, ".claude");
   const realClaudeJson = path.join(realHome, ".claude.json");
   const realGemini = path.join(realHome, ".gemini");
-  const resolved = resolveWithExistingAncestor(targetPath);
+  const abs = path.resolve(targetPath);
+  const resolved = noFollowLeaf
+    ? path.join(resolveWithExistingAncestor(path.dirname(abs)), path.basename(abs))
+    : resolveWithExistingAncestor(abs);
 
   if (
-    isPathInside(resolved, realClaude) ||
+    isResolvedPathInside(resolved, realClaude) ||
     resolved === resolveWithExistingAncestor(realClaudeJson)
   ) {
     throw new Error(
@@ -138,7 +145,7 @@ export function assertSafeWritePath(targetPath, writePolicy = {}) {
   const testMode = process.env.MIGRATE_KIT_TEST_MODE === "1";
   const allowRealGemini = Boolean(writePolicy.allowRealHomeWrites) && !testMode;
 
-  if (!allowRealGemini && isPathInside(resolved, realGemini)) {
+  if (!allowRealGemini && isResolvedPathInside(resolved, realGemini)) {
     throw new Error(
       `SAFETY BLOCK: Refusing write inside real ~/.gemini (${targetPath}). Use --sandbox <dir> for isolated testing or explicit --live outside test mode.`,
     );
@@ -146,7 +153,7 @@ export function assertSafeWritePath(targetPath, writePolicy = {}) {
 
   if (Array.isArray(writePolicy.allowedWriteRoots)) {
     const insideAllowed = writePolicy.allowedWriteRoots.some((root) =>
-      isPathInside(resolved, root),
+      isResolvedPathInside(resolved, root),
     );
     if (!insideAllowed) {
       throw new Error(
@@ -224,7 +231,17 @@ export function writeBufferAtomic(filePath, buf, { mode, writePolicy = {} } = {}
 }
 
 export function removePathSafe(targetPath, writePolicy = {}) {
-  assertSafeWritePath(targetPath, writePolicy);
+  let isSym = false;
+  try {
+    isSym = fs.lstatSync(targetPath).isSymbolicLink();
+  } catch {
+    isSym = false;
+  }
+  assertSafeWritePath(targetPath, writePolicy, { noFollowLeaf: isSym });
+  if (isSym) {
+    fs.unlinkSync(targetPath);
+    return;
+  }
   fs.rmSync(targetPath, { recursive: true, force: true });
 }
 
@@ -402,6 +419,34 @@ export function safeCopyDirectoryMaterialized(
   return stats;
 }
 
+export function copyRawDirectorySnapshot(srcDir, dstDir, { writePolicy = {} } = {}) {
+  ensureDirSafe(dstDir, writePolicy);
+  const walk = (curSrc, curDst) => {
+    const entries = fs.readdirSync(curSrc, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    );
+    for (const entry of entries) {
+      const childSrc = path.join(curSrc, entry.name);
+      const childDst = path.join(curDst, entry.name);
+      const lst = fs.lstatSync(childSrc);
+      if (lst.isSymbolicLink()) {
+        assertSafeWritePath(childDst, writePolicy, { noFollowLeaf: true });
+        fs.symlinkSync(fs.readlinkSync(childSrc), childDst);
+      } else if (lst.isDirectory()) {
+        ensureDirSafe(childDst, writePolicy);
+        walk(childSrc, childDst);
+      } else if (lst.isFile()) {
+        const mode = lst.mode & 0o777;
+        writeBufferAtomic(childDst, fs.readFileSync(childSrc), {
+          mode: mode || 0o644,
+          writePolicy,
+        });
+      }
+    }
+  };
+  walk(srcDir, dstDir);
+}
+
 export function slugifyKebab(input, fallback = "item") {
   const cleaned = String(input || "")
     .normalize("NFKD")
@@ -416,6 +461,11 @@ export function slugifyKebab(input, fallback = "item") {
 export function estimateTokens(text) {
   if (!text) return 0;
   return Math.ceil(Buffer.byteLength(String(text), "utf8") / 3.5);
+}
+
+export function measureSkillCatalogEntryBytes(name, skillPath, description) {
+  const oneLineDesc = String(description || "").replace(/\s+/g, " ").trim();
+  return Buffer.byteLength(`- ${name} (${skillPath}): ${oneLineDesc}\n`, "utf8");
 }
 
 export function isMainModule(metaUrl) {

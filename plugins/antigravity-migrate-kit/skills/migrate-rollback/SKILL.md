@@ -12,9 +12,11 @@ disable-model-invocation: true
 ## Goal
 
 Safely and idempotently undo a previous `migrate-cli.mjs apply` by verifying
-recorded SHA-256 hashes, uninstalling newly created migrated plugins, restoring
-snapshotted configuration files, and removing any `.git/info/exclude` entries
-added during migration.
+recorded SHA-256 hashes, uninstalling newly created migrated plugins, removing
+or restoring standalone and workspace skills (including verbatim snapshots of
+pre-existing skill directories and symlinks), restoring snapshotted
+configuration files, and removing any `.git/info/exclude` entries added during
+migration.
 
 ## Instructions
 
@@ -23,8 +25,8 @@ added during migration.
    ```bash
    node "$KIT/scripts/migrate-cli.mjs" rollback latest [--sandbox "$SANDBOX" | --live] --dry-run --json
    ```
-3. Show the user the exact list of plugins to uninstall, files to restore, and any SHA-256 drift warnings (if the user manually edited migrated files after apply, warn clearly and require explicit confirmation before `--force`).
-4. On confirmation, execute the rollback without `--dry-run` and verify `agy plugin list` (or `HOME="$SANDBOX/home" agy plugin list` for sandbox rollbacks) reflects the restored state.
+3. Show the user the exact list of plugins to uninstall, standalone/workspace skills to remove or restore, files to restore, and any SHA-256 drift warnings (if the user manually edited migrated plugins, skills, or files after apply, warn clearly and require explicit confirmation before `--force`).
+4. On confirmation, execute the rollback without `--dry-run` and verify `agy plugin list` (or `HOME="$SANDBOX/home" agy plugin list` for sandbox rollbacks) and `~/.gemini/config/skills/` reflect the restored state.
 
 ## Definition of Done
 
@@ -39,4 +41,4 @@ added during migration.
 
 ## Rationalizations
 
-- "Rollback is safe, I'll skip `--dry-run`" -> if the user edited a migrated rule or agent post-apply, `--dry-run` surfaces SHA-256 drift before overwriting their edits.
+- "Rollback is safe, I'll skip `--dry-run`" -> if the user edited a migrated skill, rule, or agent post-apply, `--dry-run` surfaces SHA-256 drift before overwriting their edits.

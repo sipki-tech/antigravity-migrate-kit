@@ -27,7 +27,7 @@ repository while leaving `.claude/`, `.claude-plugin/`, `CLAUDE.md`, and
    ```
 3. Stage dual-harness outputs into an isolated staging directory first:
    ```bash
-   node "$KIT/scripts/migrate-cli.mjs" stage --mode dual-harness --project . --sandbox "$SANDBOX" --json
+   node "$KIT/scripts/migrate-cli.mjs" stage --mode dual-harness --project . --no-global --sandbox "$SANDBOX" --json
    ```
 4. If `$SANDBOX/staging/ai-queue.json` lists hook scripts or dynamic skill syntax, invoke `migrate-semantic-porter` on `$SANDBOX/staging/` and show the unified diff.
 5. Run dual-harness verification (filters only documented Claude shadow warnings by exact `findings[].file` and `findings[].message`, since `agy plugin validate --json` has no `code` field):

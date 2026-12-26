@@ -1,6 +1,4 @@
 #!/usr/bin/env node
-// antigravity-migrate-kit CLI: audit | plan | stage | verify | apply | rollback
-// Zero external dependencies (Node >= 20 built-ins only).
 
 import path from "node:path";
 import {
@@ -25,42 +23,46 @@ Usage:
   migrate-cli.mjs audit [options]
   migrate-cli.mjs plan [options]
   migrate-cli.mjs stage (--sandbox <dir> | --out <dir>) [options]
-  migrate-cli.mjs verify <target-dir> [--dual-harness] [--single-plugin-dir] [--json]
+  migrate-cli.mjs verify <target-dir> [--dual-harness] [--single-plugin-dir] [--allow-skills-budget-overflow] [--json]
   migrate-cli.mjs apply <staging-dir> (--sandbox <dir> | --target-home <dir> | --live) [options]
   migrate-cli.mjs rollback [timestamp|latest] (--sandbox <dir> | --target-home <dir> | --live) [options]
 
 Key Options:
-  --sandbox <dir>             Isolated sandbox root (staging/, home/.gemini/, workspace/, backups/)
-  --target-home <dir>         Isolated fake HOME directory (never touches real ~/.gemini)
-  --live                      Explicit opt-in to write into real global ~/.gemini (blocked in test mode)
-  --source <dir>              Override Claude config directory (default: ~/.claude or CLAUDE_CONFIG_DIR)
-  --source-home <dir>         Override source home directory (for testing)
-  --claude-json <path>        Override ~/.claude.json path
-  --project <dir>             Include workspace project directory (.claude/, CLAUDE.md, .mcp.json)
-  --claude-plugin <dir>       Convert a single standalone Claude Code plugin directory
-  --no-global                 Skip global ~/.claude discovery (project-only)
-  --mode <mode>               plugin-bundle (default) | dual-harness | both
-  --symlinks <mode>           materialize (default) | skip-shared
-  --mcp-dedupe <mode>         auto (default) | name-only | off
-  --plugin-name <name>        Core plugin name (default: ${DEFAULT_CORE_PLUGIN_NAME})
-  --mcp-plugin-name <name>    Secret-bearing MCP plugin name (default: ${DEFAULT_MCP_PLUGIN_NAME})
-  --single-plugin             Combine secret-bearing MCPs into core plugin (disables plugin until /plugin setup)
-  --memory-mode <mode>        plugin-bundle (default) | project-excluded | both | off
-  --memory-max-age-days <n>   Project memory staleness cutoff (default: ${LIMITS.DEFAULT_MEMORY_MAX_AGE_DAYS})
-  --max-skill-bytes <n>       Target max SKILL.md body bytes before lossless split (default: ${LIMITS.SAFE_SKILL_SPLIT_BYTES})
-  --sonnet-tier <tier>        inherit (default) | flash
-  --prepare-smoke-workspace   Mirror staged plugins into <sandbox>/workspace/.agents/plugins/
-  --apply-cli-settings        Merge translated permissions into <target-home>/.gemini/antigravity-cli/settings.json
-  --apply-project-memory      Apply staged per-project .agents/rules/ overlays
-  --include-disabled-plugins  Include disabled plugins from installed_plugins.json v2
-  --no-home-project-mcps      Skip MCP servers under ~/.claude.json#projects["~"]
-  --enable-local-bins         Keep non-node Stdio MCP servers enabled if binary exists on PATH
-  --dry-run                   Preview without writing
-  --force                     Override SHA-256 drift check on rollback
-  --out <path>                Write output artifact/file
-  --json                      Output machine-readable JSON
-  -h, --help                  Show help
-  -v, --version               Show version
+  --sandbox <dir>                 Isolated sandbox root (staging/, home/.gemini/, workspace/, backups/)
+  --target-home <dir>             Isolated fake HOME directory (never touches real ~/.gemini)
+  --live                          Explicit opt-in to write into real global ~/.gemini (blocked in test mode)
+  --source <dir>                  Override Claude config directory (default: ~/.claude or CLAUDE_CONFIG_DIR)
+  --source-home <dir>             Override source home directory (for testing)
+  --claude-json <path>            Override ~/.claude.json path
+  --project <dir>                 Include workspace project directory (.claude/, CLAUDE.md, .mcp.json)
+  --claude-plugin <dir>           Convert a single standalone Claude Code plugin directory
+  --no-global                     Skip global ~/.claude discovery (project-only)
+  --mode <mode>                   plugin-bundle (default) | dual-harness | both
+  --skills-target <target>        standalone (default) | plugin
+  --plugins-target <target>       split (default) | merge
+  --symlinks <mode>               skip-shared (default) | materialize
+  --slash-only-skills <globs>     Comma-separated glob patterns (e.g. "seo-*") to mark disable-model-invocation: true
+  --allow-skills-budget-overflow  Allow verify/apply when staged active <skills> catalog exceeds 40 KB
+  --mcp-dedupe <mode>             auto (default) | name-only | off
+  --plugin-name <name>            Core plugin name (default: ${DEFAULT_CORE_PLUGIN_NAME})
+  --mcp-plugin-name <name>        Secret-bearing MCP plugin name (default: ${DEFAULT_MCP_PLUGIN_NAME})
+  --single-plugin                 Combine secret-bearing MCPs into core plugin (disables plugin until /plugin setup)
+  --memory-mode <mode>            plugin-bundle (default) | project-excluded | both | off
+  --memory-max-age-days <n>       Project memory staleness cutoff (default: ${LIMITS.DEFAULT_MEMORY_MAX_AGE_DAYS})
+  --max-skill-bytes <n>           Target max SKILL.md body bytes before lossless split (default: ${LIMITS.SAFE_SKILL_SPLIT_BYTES})
+  --sonnet-tier <tier>            inherit (default) | flash
+  --prepare-smoke-workspace       Mirror staged plugins & skills into <sandbox>/workspace/.agents/
+  --apply-cli-settings            Merge translated permissions into <target-home>/.gemini/antigravity-cli/settings.json
+  --apply-project-memory          Apply staged per-project .agents/rules/ overlays
+  --include-disabled-plugins      Include disabled plugins from installed_plugins.json v2
+  --no-home-project-mcps          Skip MCP servers under ~/.claude.json#projects["~"]
+  --enable-local-bins             Keep non-node Stdio MCP servers enabled if binary exists on PATH
+  --dry-run                       Preview without writing
+  --force                         Override SHA-256 drift check on rollback
+  --out <path>                    Write output artifact/file
+  --json                          Output machine-readable JSON
+  -h, --help                      Show help
+  -v, --version                   Show version
 `;
 
 const BOOL_FLAGS = new Set([
@@ -80,6 +82,7 @@ const BOOL_FLAGS = new Set([
   "no-home-project-mcps",
   "enable-local-bins",
   "skip-agy-install",
+  "allow-skills-budget-overflow",
 ]);
 
 export function parseCliArgs(argv) {
@@ -133,16 +136,49 @@ function parseEnumFlag(raw, name, allowed, fallback) {
   return val;
 }
 
-function buildIrOptions(flags) {
+function parseCsvListFlag(raw) {
+  if (!raw) return [];
+  return String(raw)
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function buildIrOptions(flags, { defaultNoGlobal = false, backupDir = null } = {}) {
   return {
     sourceDir: flags.source,
     sourceHome: flags["source-home"],
     claudeJson: flags["claude-json"],
     projectDir: flags.project,
     collisionGeminiDir: flags["collision-gemini"],
-    noGlobal: Boolean(flags["no-global"]),
+    backupDir: backupDir || flags["backup-dir"] || null,
+    noGlobal: Boolean(flags["no-global"]) || Boolean(defaultNoGlobal),
     standaloneClaudePluginDir: flags["claude-plugin"],
-    symlinksMode: parseEnumFlag(flags.symlinks, "symlinks", ["materialize", "skip-shared"], "materialize"),
+    skillsTarget: parseEnumFlag(
+      flags["skills-target"],
+      "skills-target",
+      ["standalone", "plugin"],
+      "standalone",
+    ),
+    pluginsTarget: parseEnumFlag(
+      flags["plugins-target"],
+      "plugins-target",
+      ["split", "merge"],
+      "split",
+    ),
+    symlinksMode: parseEnumFlag(
+      flags.symlinks,
+      "symlinks",
+      ["skip-shared", "materialize"],
+      "skip-shared",
+    ),
+    slashOnlySkills: parseCsvListFlag(flags["slash-only-skills"]),
+    memoryMode: parseEnumFlag(
+      flags["memory-mode"],
+      "memory-mode",
+      ["plugin-bundle", "project-excluded", "both", "off"],
+      "plugin-bundle",
+    ),
     mcpDedupe: parseEnumFlag(flags["mcp-dedupe"], "mcp-dedupe", ["auto", "name-only", "off"], "auto"),
     pluginName: flags["plugin-name"] || DEFAULT_CORE_PLUGIN_NAME,
     mcpPluginName: flags["mcp-plugin-name"] || DEFAULT_MCP_PLUGIN_NAME,
@@ -162,7 +198,7 @@ function buildIrOptions(flags) {
     includeHomeProjectMcps: !flags["no-home-project-mcps"],
     enableLocalBins: Boolean(flags["enable-local-bins"]),
     sonnetTier: parseEnumFlag(flags["sonnet-tier"], "sonnet-tier", ["inherit", "flash"], "inherit"),
-    scanRoots: flags["scan-roots"] ? String(flags["scan-roots"]).split(",").filter(Boolean) : [],
+    scanRoots: parseCsvListFlag(flags["scan-roots"]),
   };
 }
 
@@ -206,22 +242,23 @@ export function runCli(argv) {
       throw new Error("`stage` requires `--sandbox <dir>` or `--out <staging-dir>`.");
     }
 
-    const ir = buildClaudeMigrationIr(buildIrOptions(flags));
     const mode = parseEnumFlag(flags.mode, "mode", ["plugin-bundle", "dual-harness", "both"], "plugin-bundle");
-    const memoryMode = parseEnumFlag(
-      flags["memory-mode"],
-      "memory-mode",
-      ["plugin-bundle", "project-excluded", "both", "off"],
-      "plugin-bundle",
-    );
+    const irOptions = buildIrOptions(flags, {
+      defaultNoGlobal: mode === "dual-harness",
+      backupDir: ctx.backupDir,
+    });
+    const ir = buildClaudeMigrationIr(irOptions);
+    const memoryMode = irOptions.memoryMode;
     const result = { mode, stagingDir: ctx.stagingDir };
 
     if (mode === "plugin-bundle" || mode === "both") {
       result.pluginBundle = emitPluginBundle(ir, {
         stagingDir: ctx.stagingDir,
-        pluginName: flags["plugin-name"] || DEFAULT_CORE_PLUGIN_NAME,
-        mcpPluginName: flags["mcp-plugin-name"] || DEFAULT_MCP_PLUGIN_NAME,
-        splitSecretMcps: !flags["single-plugin"],
+        pluginName: irOptions.pluginName,
+        mcpPluginName: irOptions.mcpPluginName,
+        splitSecretMcps: irOptions.splitSecretMcps,
+        skillsTarget: irOptions.skillsTarget,
+        pluginsTarget: irOptions.pluginsTarget,
         memoryMode,
         projectOverlaysDir: ctx.projectOverlaysDir,
         smokeWorkspace: ctx.smokeWorkspace,
@@ -252,6 +289,16 @@ export function runCli(argv) {
         for (const p of result.pluginBundle.emittedPlugins) {
           process.stdout.write(`  - plugin: ${p.name} (${p.role})\n`);
         }
+        if (result.pluginBundle.emittedStandaloneSkills.length > 0) {
+          process.stdout.write(
+            `  - standalone skills: ${result.pluginBundle.emittedStandaloneSkills.length}\n`,
+          );
+        }
+        if (result.pluginBundle.emittedWorkspaceSkills.length > 0) {
+          process.stdout.write(
+            `  - workspace skills: ${result.pluginBundle.emittedWorkspaceSkills.length}\n`,
+          );
+        }
       }
       if (result.dualHarness) {
         process.stdout.write(
@@ -277,13 +324,14 @@ export function runCli(argv) {
       dualHarness: Boolean(flags["dual-harness"]),
       singlePluginDir: Boolean(flags["single-plugin-dir"]),
       targetHome: ctx.targetHome,
+      allowSkillsBudgetOverflow: Boolean(flags["allow-skills-budget-overflow"]),
     });
     if (flags.json) {
       process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
     } else {
       const agyNote = res.gate1SkippedAgyAbsent ? " (Gate 1 skipped: agy not on PATH)" : "";
       process.stdout.write(
-        `Verify ${res.ok ? "PASS" : "FAIL"}: ${res.pluginsChecked} plugin(s), ${res.workspacesChecked} workspace(s), ${res.errorCount} error(s), ${res.warningCount} warning(s), ${res.gates.gate3SecretLeakGate.leaks.length} secret leak(s)${agyNote}\n`,
+        `Verify ${res.ok ? "PASS" : "FAIL"}: ${res.pluginsChecked} plugin(s), ${res.standaloneSkillsRootsChecked} skills root(s), ${res.workspacesChecked} workspace(s), ${res.errorCount} error(s), ${res.warningCount} warning(s), ${res.gates.gate3SecretLeakGate.leaks.length} secret leak(s)${agyNote}\n`,
       );
     }
     return res.ok ? 0 : 1;
@@ -304,6 +352,7 @@ export function runCli(argv) {
       dualHarness: Boolean(flags["dual-harness"]),
       dryRun: Boolean(flags["dry-run"]),
       skipAgyInstall: Boolean(flags["skip-agy-install"]),
+      allowSkillsBudgetOverflow: Boolean(flags["allow-skills-budget-overflow"]),
     });
     if (flags.json) {
       process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
@@ -311,7 +360,7 @@ export function runCli(argv) {
       process.stdout.write("Apply BLOCKED by verification gates.\n");
     } else if (res.dryRun) {
       process.stdout.write(
-        `Apply dry-run (${res.mode}): plugins=[${res.plannedPlugins.join(", ")}] dualHarnessFiles=${res.plannedDualHarnessFiles.length} target=${res.targetGemini}\n`,
+        `Apply dry-run (${res.mode}): plugins=[${res.plannedPlugins.join(", ")}] skills=[${res.plannedStandaloneSkills.join(", ")}] dualHarnessFiles=${res.plannedDualHarnessFiles.length} target=${res.targetGemini}\n`,
       );
     } else {
       process.stdout.write(

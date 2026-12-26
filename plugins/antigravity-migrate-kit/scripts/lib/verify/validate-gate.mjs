@@ -1,15 +1,10 @@
-// 3-Gate Verification Pipeline:
-// Gate 1: agy plugin validate --strict --json (filtering documented dual-harness shadows by file + message)
-// Gate 2: Static blind-spot linter (all agy 1.5.17–1.5.18 traps; supports BOTH plugins AND non-plugin .agents/ workspaces!)
-// Gate 3: Zero-Secret Leak Gate
-
 import fs from "node:fs";
 import path from "node:path";
 import { DUAL_HARNESS_ALLOWED_SHADOW_RE, LIMITS } from "../constants.mjs";
-import { hasUtf8Bom, readTextUtf8 } from "../fs-safe.mjs";
+import { getRealUserHome, hasUtf8Bom, readTextUtf8 } from "../fs-safe.mjs";
 import { runAgy } from "../sandbox.mjs";
 import { scanTreeForSecrets } from "../security/secrets.mjs";
-import { lintPluginBlindSpots } from "./blind-spots.mjs";
+import { lintPluginBlindSpots, lintStandaloneSkillsRoot } from "./blind-spots.mjs";
 
 function isAllowedDualHarnessShadowFinding(finding) {
   if (!finding || finding.severity !== "warning") return false;
@@ -85,40 +80,108 @@ function runAgyValidateSingle(pluginDir, { dualHarness = false, targetHome = nul
   };
 }
 
-function discoverTargetsToVerify(targetDir, { singlePluginDir = false } = {}) {
+function directoryLooksLikeSkillsRoot(dirPath) {
+  if (!dirPath || !fs.existsSync(dirPath)) return false;
+  try {
+    const st = fs.statSync(dirPath);
+    if (!st.isDirectory()) return false;
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    return entries.some(
+      (e) =>
+        e.isDirectory() &&
+        !e.name.startsWith(".") &&
+        fs.existsSync(path.join(dirPath, e.name, "SKILL.md")),
+    );
+  } catch {
+    return false;
+  }
+}
+
+function discoverTargetsToVerify(targetDir, { singlePluginDir = false, dualHarness = false } = {}) {
+  const skillProvenanceMap = new Map();
+
   if (singlePluginDir) {
-    return { pluginDirs: [path.resolve(targetDir)], workspaceAgentsDirs: [] };
+    return {
+      pluginDirs: [path.resolve(targetDir)],
+      workspaceAgentsDirs: [],
+      standaloneSkillsDirs: [],
+      skillProvenanceMap,
+      hasStagingManifest: false,
+    };
   }
 
   const pluginDirs = [];
   const workspaceAgentsDirs = [];
+  const standaloneSkillsDirs = [];
+  let hasStagingManifest = false;
+
+  const registerSkillProvenance = (skillEntries) => {
+    for (const s of skillEntries || []) {
+      if (!s?.relDir) continue;
+      const absMd = path.resolve(targetDir, s.relDir, "SKILL.md");
+      skillProvenanceMap.set(absMd, {
+        kind: s.kind || "skill",
+        sourceHadDisableModelInvocation: Boolean(s.sourceHadDisableModelInvocation),
+        explicitSlashOnly: Boolean(s.explicitSlashOnly),
+      });
+    }
+  };
 
   const manifestPath = path.join(targetDir, "staging-manifest.json");
-  if (fs.existsSync(manifestPath)) {
+  const dhManifestPath = path.join(targetDir, "dual-harness-manifest.json");
+  const dhDir = path.join(targetDir, "dual-harness");
+
+  const hasStagingManifestFile = fs.existsSync(manifestPath);
+  const hasDualHarnessManifestFile = fs.existsSync(dhManifestPath);
+
+  const inspectStagingManifest =
+    hasStagingManifestFile && (!hasDualHarnessManifestFile || !dualHarness);
+  const inspectDualHarness =
+    !hasStagingManifestFile || (hasDualHarnessManifestFile && dualHarness);
+
+  if (inspectStagingManifest) {
+    hasStagingManifest = true;
     const m = JSON.parse(readTextUtf8(manifestPath));
     if (Array.isArray(m.plugins) && m.plugins.length > 0) {
-      for (const p of m.plugins) pluginDirs.push(path.resolve(targetDir, p.relDir));
+      for (const p of m.plugins) {
+        pluginDirs.push(path.resolve(targetDir, p.relDir));
+        registerSkillProvenance(p.skills);
+      }
+    }
+    const skillsRoot = path.join(targetDir, "skills");
+    if ((Array.isArray(m.standaloneSkills) && m.standaloneSkills.length > 0) || fs.existsSync(skillsRoot)) {
+      if (fs.existsSync(skillsRoot)) {
+        standaloneSkillsDirs.push({ dir: skillsRoot, scope: "global" });
+      }
+      registerSkillProvenance(m.standaloneSkills);
+    }
+    const projSkillsRoot = path.join(targetDir, "project-skills");
+    if ((Array.isArray(m.workspaceSkills) && m.workspaceSkills.length > 0) || fs.existsSync(projSkillsRoot)) {
+      if (fs.existsSync(projSkillsRoot)) {
+        standaloneSkillsDirs.push({ dir: projSkillsRoot, scope: "project" });
+      }
+      registerSkillProvenance(m.workspaceSkills);
     }
   }
 
-  const dhManifestPath = path.join(targetDir, "dual-harness-manifest.json");
-  const dhDir = path.join(targetDir, "dual-harness");
-  if (fs.existsSync(dhManifestPath)) {
-    const dh = JSON.parse(readTextUtf8(dhManifestPath));
-    if (dh.isPluginRepo && fs.existsSync(path.join(dhDir, ".antigravity-plugin/plugin.json"))) {
+  if (inspectDualHarness) {
+    if (hasDualHarnessManifestFile) {
+      const dh = JSON.parse(readTextUtf8(dhManifestPath));
+      if (dh.isPluginRepo && fs.existsSync(path.join(dhDir, ".antigravity-plugin/plugin.json"))) {
+        pluginDirs.push(dhDir);
+      } else if (fs.existsSync(path.join(dhDir, ".agents"))) {
+        workspaceAgentsDirs.push(path.join(dhDir, ".agents"));
+      } else if (fs.existsSync(dhDir)) {
+        workspaceAgentsDirs.push(dhDir);
+      }
+    } else if (fs.existsSync(path.join(dhDir, ".antigravity-plugin/plugin.json"))) {
       pluginDirs.push(dhDir);
     } else if (fs.existsSync(path.join(dhDir, ".agents"))) {
       workspaceAgentsDirs.push(path.join(dhDir, ".agents"));
-    } else if (fs.existsSync(dhDir)) {
-      workspaceAgentsDirs.push(dhDir);
     }
-  } else if (fs.existsSync(path.join(dhDir, ".antigravity-plugin/plugin.json"))) {
-    pluginDirs.push(dhDir);
-  } else if (fs.existsSync(path.join(dhDir, ".agents"))) {
-    workspaceAgentsDirs.push(path.join(dhDir, ".agents"));
   }
 
-  if (pluginDirs.length === 0 && workspaceAgentsDirs.length === 0) {
+  if (pluginDirs.length === 0 && workspaceAgentsDirs.length === 0 && standaloneSkillsDirs.length === 0) {
     if (
       fs.existsSync(path.join(targetDir, "plugin.json")) ||
       fs.existsSync(path.join(targetDir, ".antigravity-plugin/plugin.json"))
@@ -126,27 +189,63 @@ function discoverTargetsToVerify(targetDir, { singlePluginDir = false } = {}) {
       pluginDirs.push(path.resolve(targetDir));
     } else if (fs.existsSync(path.join(targetDir, ".agents"))) {
       workspaceAgentsDirs.push(path.join(targetDir, ".agents"));
+    } else if (directoryLooksLikeSkillsRoot(path.join(targetDir, "skills"))) {
+      standaloneSkillsDirs.push({ dir: path.resolve(targetDir, "skills"), scope: "global" });
+    } else if (directoryLooksLikeSkillsRoot(targetDir)) {
+      standaloneSkillsDirs.push({ dir: path.resolve(targetDir), scope: "global" });
     }
   }
 
-  return { pluginDirs, workspaceAgentsDirs };
+  return {
+    pluginDirs,
+    workspaceAgentsDirs,
+    standaloneSkillsDirs,
+    skillProvenanceMap,
+    hasStagingManifest,
+  };
 }
 
 export function runThreeGateVerification(
   targetDir,
-  { dualHarness = false, singlePluginDir = false, strictWarnings = true, targetHome = null } = {},
+  {
+    dualHarness = false,
+    singlePluginDir = false,
+    strictWarnings = true,
+    targetHome = null,
+    allowSkillsBudgetOverflow = false,
+  } = {},
 ) {
   const absTarget = path.resolve(targetDir);
-  const { pluginDirs, workspaceAgentsDirs } = discoverTargetsToVerify(absTarget, {
-    singlePluginDir,
-  });
+  const {
+    pluginDirs,
+    workspaceAgentsDirs,
+    standaloneSkillsDirs,
+    skillProvenanceMap,
+    hasStagingManifest,
+  } = discoverTargetsToVerify(absTarget, { singlePluginDir, dualHarness });
 
+  const homeForBudget = targetHome ? path.resolve(targetHome) : getRealUserHome();
   const agyResults = [];
   const blindSpotResults = [];
   let errorCount = 0;
   let warningCount = 0;
 
-  if (pluginDirs.length === 0 && workspaceAgentsDirs.length === 0) {
+  let totalSkills = 0;
+  let activeCount = 0;
+  let slashOnlyCount = 0;
+  let activeBytes = 0;
+  let emittedMassDmiWarning = false;
+
+  const accumulateSkillStats = (st) => {
+    if (!st) return;
+    totalSkills += st.totalSkills || 0;
+    activeCount += st.activeSkills || 0;
+    slashOnlyCount += st.slashOnlySkills || 0;
+    activeBytes += st.activeCatalogBytes || 0;
+    if (st.emittedMassDmiWarning) emittedMassDmiWarning = true;
+  };
+
+  if (pluginDirs.length === 0 && workspaceAgentsDirs.length === 0 && standaloneSkillsDirs.length === 0) {
     errorCount += 1;
     blindSpotResults.push({
       pluginDir: absTarget,
@@ -156,7 +255,7 @@ export function runThreeGateVerification(
           severity: "error",
           file: absTarget,
           code: "NO_TARGETS_FOUND",
-          message: "No plugin or .agents/ directories found to verify.",
+          message: "No plugin, standalone skills, or .agents/ directories found to verify.",
         },
       ],
       warnings: [],
@@ -171,7 +270,15 @@ export function runThreeGateVerification(
       else if (f.severity === "warning") warningCount += 1;
     }
 
-    const g2 = lintPluginBlindSpots(pDir, { dualHarness, isWorkspaceAgentsDir: false });
+    const pluginName = path.basename(pDir);
+    const g2 = lintPluginBlindSpots(pDir, {
+      dualHarness,
+      isWorkspaceAgentsDir: false,
+      skillProvenanceMap,
+      hasStagingManifest,
+      catalogTargetBasePath: path.join(homeForBudget, ".gemini/config/plugins", pluginName, "skills"),
+    });
+    accumulateSkillStats(g2.skillStats);
     blindSpotResults.push({ pluginDir: pDir, ...g2 });
     errorCount += g2.errors.length;
     warningCount += g2.warnings.length;
@@ -181,8 +288,11 @@ export function runThreeGateVerification(
     const g2 = lintPluginBlindSpots(wsAgentsDir, {
       dualHarness: true,
       isWorkspaceAgentsDir: true,
+      skillProvenanceMap,
+      hasStagingManifest,
+      catalogTargetBasePath: ".agents/skills",
     });
-    // Also validate sibling root AGENTS.md (e.g. dual-harness/AGENTS.md) for BOM, symlink, and 24 KB cap.
+    accumulateSkillStats(g2.skillStats);
     const parentRoot = path.basename(wsAgentsDir) === ".agents" ? path.dirname(wsAgentsDir) : wsAgentsDir;
     const rootAgentsMd = path.join(parentRoot, "AGENTS.md");
     if (fs.existsSync(rootAgentsMd)) {
@@ -220,6 +330,61 @@ export function runThreeGateVerification(
     warningCount += g2.warnings.length;
   }
 
+  for (const skTarget of standaloneSkillsDirs) {
+    const basePath =
+      skTarget.scope === "project"
+        ? ".agents/skills"
+        : path.join(homeForBudget, ".gemini/config/skills");
+    const g2 = lintStandaloneSkillsRoot(skTarget.dir, {
+      skillProvenanceMap,
+      hasStagingManifest,
+      catalogTargetBasePath: basePath,
+    });
+    accumulateSkillStats(g2.skillStats);
+    blindSpotResults.push({ pluginDir: skTarget.dir, ...g2 });
+    errorCount += g2.errors.length;
+    warningCount += g2.warnings.length;
+  }
+
+  if (
+    !hasStagingManifest &&
+    !emittedMassDmiWarning &&
+    totalSkills > 0 &&
+    slashOnlyCount >= LIMITS.MASS_DISABLE_MODEL_MIN_COUNT &&
+    slashOnlyCount / totalSkills >= LIMITS.MASS_DISABLE_MODEL_RATIO
+  ) {
+    const massWarn = {
+      severity: "warning",
+      file: absTarget,
+      code: "MASS_DISABLE_MODEL_INVOCATION",
+      message: `${slashOnlyCount}/${totalSkills} verified skills set disable-model-invocation: true (>= ${LIMITS.MASS_DISABLE_MODEL_MIN_COUNT} and >= ${Math.round(LIMITS.MASS_DISABLE_MODEL_RATIO * 100)}%).`,
+    };
+    warningCount += 1;
+    blindSpotResults.push({ pluginDir: absTarget, ok: true, errors: [], warnings: [massWarn] });
+  }
+
+  const skillsBudget = {
+    totalSkills,
+    activeCount,
+    slashOnlyCount,
+    activeBytes,
+    maxCatalogBytes: LIMITS.MAX_SKILLS_CATALOG_BYTES,
+    warnCatalogBytes: LIMITS.WARN_SKILLS_CATALOG_BYTES,
+    withinCatalogBudget: activeBytes <= LIMITS.MAX_SKILLS_CATALOG_BYTES,
+    allowOverflow: Boolean(allowSkillsBudgetOverflow),
+  };
+
+  if (activeBytes > LIMITS.MAX_SKILLS_CATALOG_BYTES && !allowSkillsBudgetOverflow) {
+    const budgetWarn = {
+      severity: "warning",
+      file: absTarget,
+      code: "STAGED_SKILLS_CATALOG_EXCEEDS_40KB",
+      message: `Staged active <skills> catalog is ${activeBytes} B across ${activeCount} skill(s) (exceeds ${LIMITS.MAX_SKILLS_CATALOG_BYTES} B cap). Pass --slash-only-skills <globs> to slim the catalog or --allow-skills-budget-overflow to opt in.`,
+    };
+    warningCount += 1;
+    blindSpotResults.push({ pluginDir: absTarget, ok: true, errors: [], warnings: [budgetWarn] });
+  }
+
   const secretGate = scanTreeForSecrets(absTarget);
   if (!secretGate.ok) {
     errorCount += secretGate.leaks.length;
@@ -235,9 +400,11 @@ export function runThreeGateVerification(
     targetDir: absTarget,
     pluginsChecked: pluginDirs.length,
     workspacesChecked: workspaceAgentsDirs.length,
+    standaloneSkillsRootsChecked: standaloneSkillsDirs.length,
     gate1SkippedAgyAbsent,
     errorCount,
     warningCount,
+    skillsBudget,
     gates: {
       gate1AgyValidate: { ok: gate1Ok, results: agyResults },
       gate2BlindSpots: { ok: gate2Ok, results: blindSpotResults },

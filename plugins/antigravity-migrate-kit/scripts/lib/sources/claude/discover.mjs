@@ -3,7 +3,13 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { getRealUserHome, readTextUtf8 } from "../../fs-safe.mjs";
+import {
+  getRealUserHome,
+  measureSkillCatalogEntryBytes,
+  readTextUtf8,
+  statFollowingSymlink,
+} from "../../fs-safe.mjs";
+import { splitFrontmatter } from "../../parsers/frontmatter.mjs";
 import { parseJsonc } from "../../parsers/jsonc.mjs";
 import {
   assertPathNotHardBlocked,
@@ -46,7 +52,137 @@ function inspectExistingAntigravityMcps(geminiDir) {
   }
 }
 
-function inspectExistingAntigravityState(targetGeminiDir, targetHomeDir) {
+function readPluginDisabledDefault(pluginDir) {
+  const candidates = [
+    path.join(pluginDir, ".antigravity-plugin/plugin.json"),
+    path.join(pluginDir, ".gemini-plugin/plugin.json"),
+    path.join(pluginDir, "plugin.json"),
+  ];
+  for (const mf of candidates) {
+    if (!fs.existsSync(mf)) continue;
+    try {
+      const parsed = parseJsonc(readTextUtf8(mf), mf);
+      return parsed?.disabled === true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function scanExistingSkillsCatalog(targetGeminiDir, targetHomeDir) {
+  const activeByName = new Map();
+  const scanDir = (dir, sourceLabel) => {
+    if (!dir || !fs.existsSync(dir)) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir).sort((a, b) => a.localeCompare(b));
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.startsWith(".")) continue;
+      const logicalDir = path.join(dir, entry);
+      const info = statFollowingSymlink(logicalDir);
+      if (!info || !info.stat.isDirectory()) continue;
+      const realSkillMd = path.join(info.realPath, "SKILL.md");
+      if (!fs.existsSync(realSkillMd)) continue;
+      try {
+        const parsed = splitFrontmatter(readTextUtf8(realSkillMd));
+        if (parsed.data["disable-model-invocation"] === true) continue;
+        const name = String(parsed.data.name || entry).trim();
+        if (!name || activeByName.has(name)) continue;
+        const desc = String(parsed.data.description || "").trim();
+        const logicalSkillMd = path.join(logicalDir, "SKILL.md");
+        const bytes = measureSkillCatalogEntryBytes(name, logicalSkillMd, desc);
+        activeByName.set(name, { name, source: sourceLabel, bytes });
+      } catch {
+        // Ignore malformed skill during discovery.
+      }
+    }
+  };
+
+  scanDir(path.join(targetGeminiDir, "config/skills"), "~/.gemini/config/skills");
+  scanDir(path.join(targetHomeDir, ".agents/skills"), "~/.agents/skills");
+
+  const configPath = path.join(targetGeminiDir, "config/config.json");
+  let configPlugins = {};
+  if (fs.existsSync(configPath)) {
+    try {
+      const cfg = parseJsonc(readTextUtf8(configPath), configPath);
+      if (cfg?.plugins && typeof cfg.plugins === "object") configPlugins = cfg.plugins;
+    } catch {
+      // Ignore malformed config.json during discovery.
+    }
+  }
+
+  const pluginsDir = path.join(targetGeminiDir, "config/plugins");
+  if (fs.existsSync(pluginsDir)) {
+    let pEntries = [];
+    try {
+      pEntries = fs.readdirSync(pluginsDir).sort((a, b) => a.localeCompare(b));
+    } catch {
+      pEntries = [];
+    }
+    for (const pName of pEntries) {
+      if (pName.startsWith(".")) continue;
+      const pDir = path.join(pluginsDir, pName);
+      const info = statFollowingSymlink(pDir);
+      if (!info || !info.stat.isDirectory()) continue;
+      const cfgEntry = configPlugins[pName];
+      const enabled =
+        typeof cfgEntry?.enabled === "boolean"
+          ? cfgEntry.enabled
+          : !readPluginDisabledDefault(info.realPath);
+      if (!enabled) continue;
+      scanDir(path.join(pDir, "skills"), `plugin:${pName}`);
+    }
+  }
+
+  const entries = Array.from(activeByName.values());
+  return {
+    activeCount: entries.length,
+    totalBytes: entries.reduce((sum, e) => sum + e.bytes, 0),
+    entries,
+  };
+}
+
+function inspectManagedMigrateKitSkills(targetHomeDir, targetGeminiDir, extraBackupDir = null) {
+  const managed = new Set();
+  const backupDirs = [
+    extraBackupDir ? path.resolve(extraBackupDir) : null,
+    path.join(targetHomeDir, ".antigravity-migrate-backups"),
+  ].filter(Boolean);
+
+  const expectedSkillsRoot = path.resolve(targetGeminiDir, "config/skills");
+
+  for (const bDir of backupDirs) {
+    const latestPath = path.join(bDir, "latest.json");
+    if (!fs.existsSync(latestPath)) continue;
+    try {
+      const latest = parseJsonc(readTextUtf8(latestPath), latestPath);
+      const receiptPath = latest?.receiptPath;
+      if (!receiptPath || !fs.existsSync(receiptPath)) continue;
+      const receipt = parseJsonc(readTextUtf8(receiptPath), receiptPath);
+      if (receipt?.rolledBackAt) continue;
+      for (const sk of receipt?.skills || []) {
+        if (!sk?.name) continue;
+        if (
+          sk.scope === "standalone" ||
+          (sk.dstSkillDir && path.dirname(path.resolve(sk.dstSkillDir)) === expectedSkillsRoot)
+        ) {
+          managed.add(sk.name);
+        }
+      }
+    } catch {
+      // Ignore unreadable backup receipts during discovery.
+    }
+  }
+
+  return Array.from(managed);
+}
+
+function inspectExistingAntigravityState(targetGeminiDir, targetHomeDir, { backupDir = null } = {}) {
   const pluginsDir = path.join(targetGeminiDir, "config/plugins");
   const skillsDir = path.join(targetGeminiDir, "config/skills");
   const agentsDir = path.join(targetGeminiDir, "config/agents");
@@ -82,10 +218,22 @@ function inspectExistingAntigravityState(targetGeminiDir, targetHomeDir) {
     }
   }
 
+  const existingSkills = listNames(skillsDir);
+  const existingSkillsCatalog = scanExistingSkillsCatalog(targetGeminiDir, targetHomeDir);
+  const managedMigrateKitSkills = inspectManagedMigrateKitSkills(
+    targetHomeDir,
+    targetGeminiDir,
+    backupDir,
+  );
+
   return {
     geminiDir: targetGeminiDir,
     existingPlugins: listNames(pluginsDir),
-    existingSkills: listNames(skillsDir),
+    existingSkills,
+    existingGeminiSkills: existingSkills,
+    existingGeminiSkillsDir: skillsDir,
+    managedMigrateKitSkills,
+    existingSkillsCatalog,
     existingAgents: listNames(agentsDir).map((n) => n.replace(/\.md$/, "")),
     sharedAgentsSkills: listNames(sharedAgentsSkillsDir),
     sharedAgentsSkillsDir,
@@ -125,6 +273,7 @@ export function discoverClaudeEnvironment(opts = {}) {
   const antigravityTarget = inspectExistingAntigravityState(
     targetGeminiForCollision,
     targetHomeForCollision,
+    { backupDir: opts.backupDir || null },
   );
 
   const inventory = {

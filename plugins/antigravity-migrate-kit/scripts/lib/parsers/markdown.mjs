@@ -433,6 +433,9 @@ export function splitOversizedMarkdown(
   };
 }
 
+const NEGATIVE_TOOL_DISCLAIMER_RE =
+  /\b(?:never|no|not|without|avoid|forbid\w*|don't|do\s+not|replaces?|instead\s+of)\b/i;
+
 export function detectSemanticPortSignals(markdown) {
   const annotated = annotateCodeFences(markdown);
   const signals = new Set();
@@ -448,6 +451,12 @@ export function detectSemanticPortSignals(markdown) {
         signals.add("claude-path-variables");
       }
       if (/\b(?:WebFetch|MultiEdit|TodoWrite|AskUserQuestion)\b|`(?:Grep|Glob)`/.test(line)) {
+        signals.add("claude-tool-prose-reference");
+      }
+      if (
+        /\b(?:grep_search|semantic_search)\b/.test(line) &&
+        !NEGATIVE_TOOL_DISCLAIMER_RE.test(line)
+      ) {
         signals.add("claude-tool-prose-reference");
       }
     }

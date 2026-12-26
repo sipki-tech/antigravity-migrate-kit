@@ -32,7 +32,7 @@ const CLAUDE_EVENT_MAP = Object.freeze({
   UserPromptSubmit: {
     target: "PreInvocation",
     mode: "adapted",
-    note: "PreInvocation fires on every model call; deduplicate using invocationNum === 1 or lastUserInput.",
+    note: "PreInvocation fires on every model call; deduplicate using invocationNum === 0 or lastUserInput.",
   },
   Stop: {
     target: "Stop",
