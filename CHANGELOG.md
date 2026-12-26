@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `--symlinks` defaults to `"skip-shared"` using normalized `SKILL.md` content comparison against `~/.agents/skills`: identical copies/symlinks are skipped with one aggregated `SHARED_SKILLS_SKIPPED_SUMMARY` warning while distinct colliding skills are preserved via `claude-<name>` disambiguation (`SKILL_RENAMED_SHARED_COLLISION`).
   - Moved staged plugin directories under `$STAGING/plugins/<name>/` and suppressed empty `claude-kit` bundles when no core rules, preferences, bundled skills, memory archive, agents, hooks, or core MCPs exist.
   - Updated `--prepare-smoke-workspace` to mirror both `$STAGING/plugins/*` and `$STAGING/skills/*` into `<smoke>/.agents/{plugins,skills}/`.
+- **CI pinning (`.github/workflows/ci.yml`):** bumped `antigravity-meta-plugin-kit` offline `ship --strict --skip-agy` gate to `--branch v0.9.0`.
 
 ### Added
 - **Standalone skill emitter, atomic apply, and SHA-256 rollback (`standalone-skills.mjs`, `fs-safe.mjs`, `apply.mjs`, `rollback.mjs`):**
